@@ -5,8 +5,110 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
 #include <vector>
-#include <unordered_map>
+
+template <typename T, size_t InlineCapacity>
+struct small_vec
+{
+	std::array<T, InlineCapacity> inline_data{};
+	size_t count = 0;
+	std::vector<T> overflow;
+
+	bool empty() const { return count == 0; }
+	size_t size() const { return count; }
+	const T *data() const { return overflow.empty() ? inline_data.data() : overflow.data(); }
+	T *data() { return overflow.empty() ? inline_data.data() : overflow.data(); }
+	const T *begin() const { return data(); }
+	const T *end() const { return data() + count; }
+	T *begin() { return data(); }
+	T *end() { return data() + count; }
+	const T &operator[](size_t i) const { return data()[i]; }
+	T &operator[](size_t i) { return data()[i]; }
+
+	void clear()
+	{
+		count = 0;
+		overflow.clear();
+	}
+	void resize(size_t n)
+	{
+		if (n <= InlineCapacity && overflow.empty())
+		{
+			for (size_t i = count; i < n; ++i)
+				inline_data[i] = T{};
+			count = n;
+			return;
+		}
+		if (overflow.empty() && count > 0)
+			overflow.assign(inline_data.data(), inline_data.data() + count);
+		overflow.resize(n);
+		count = n;
+	}
+	void assign(const T *first, const T *last)
+	{
+		const size_t n = static_cast<size_t>(last - first);
+		if (n <= InlineCapacity)
+		{
+			overflow.clear();
+			std::copy(first, last, inline_data.data());
+			count = n;
+			return;
+		}
+		overflow.assign(first, last);
+		count = n;
+	}
+};
+
+template <typename Key, typename Value, size_t Capacity = 4>
+struct small_stage_map
+{
+	using entry_type = std::pair<Key, Value>;
+	std::array<entry_type, Capacity> entries{};
+	size_t count = 0;
+
+	bool empty() const { return count == 0; }
+	size_t size() const { return count; }
+	entry_type *begin() { return entries.data(); }
+	entry_type *end() { return entries.data() + count; }
+	const entry_type *begin() const { return entries.data(); }
+	const entry_type *end() const { return entries.data() + count; }
+
+	entry_type *find(Key k)
+	{
+		for (size_t i = 0; i < count; ++i)
+			if (entries[i].first == k)
+				return &entries[i];
+		return end();
+	}
+	const entry_type *find(Key k) const
+	{
+		for (size_t i = 0; i < count; ++i)
+			if (entries[i].first == k)
+				return &entries[i];
+		return end();
+	}
+	Value &operator[](Key k)
+	{
+		if (auto *it = find(k); it != end())
+			return it->second;
+		if (count < Capacity)
+		{
+			entries[count].first = k;
+			return entries[count++].second;
+		}
+		entries[Capacity - 1].first = k;
+		return entries[Capacity - 1].second;
+	}
+	void clear()
+	{
+		count = 0;
+	}
+};
 
 /// <summary>
 /// A state block capturing current state of a command list.
@@ -24,17 +126,17 @@ struct state_block
 	/// </summary>
 	void clear();
 
-	std::vector<reshade::api::resource_view> render_targets;
+	small_vec<reshade::api::resource_view, 8> render_targets;
 	reshade::api::resource_view depth_stencil = { 0 };
-	std::unordered_map<reshade::api::pipeline_stage, reshade::api::pipeline> pipelines;
+	small_stage_map<reshade::api::pipeline_stage, reshade::api::pipeline, 8> pipelines;
 	reshade::api::primitive_topology primitive_topology = reshade::api::primitive_topology::undefined;
 	uint32_t blend_constant = 0;
 	uint32_t sample_mask = 0xFFFFFFFF;
 	uint32_t front_stencil_reference_value = 0;
 	uint32_t back_stencil_reference_value = 0;
-	std::vector<reshade::api::viewport> viewports;
-	std::vector<reshade::api::rect> scissor_rects;
-	std::unordered_map<reshade::api::shader_stage, std::pair<reshade::api::pipeline_layout, std::vector<reshade::api::descriptor_table>>> descriptor_tables;
+	small_vec<reshade::api::viewport, 8> viewports;
+	small_vec<reshade::api::rect, 8> scissor_rects;
+	small_stage_map<reshade::api::shader_stage, std::pair<reshade::api::pipeline_layout, std::vector<reshade::api::descriptor_table>>, 8> descriptor_tables;
 };
 
 /// <summary>

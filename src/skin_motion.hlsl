@@ -134,42 +134,73 @@ void Lookup(uint3 id : SV_DispatchThreadID) {
       }
     }
     result = uint4(first, min(g_WindowBones - first, g_MaxBones), source);
-    g_Table.InterlockedAdd(kPatched, 1);
-    if (source.x != kNone) g_Table.InterlockedAdd(kMatched, 1);
   }
   g_Results.Store4((g_ResultBase + id.x) * 16, result);
 }
 
-// One thread per float4 of a bone window, after its lookups: copies the window to the store (last frame's bones for
-// the next frame) and writes its previous-pose copy. The game lays a model's characters out one after another, so a
-// bone belongs to the drawn character with the greatest first bone at or below it, whatever the order of the draws;
-// it gets that character's bone from last frame's match, and keeps the current one without a match, past the end of
-// last frame's window, or when no drawn character holds it.
+// One thread per bone (3 float4 rows) of a bone window, after its lookups: copies the window to the store (last
+// frame's bones for the next frame) and writes its previous-pose copy. The game lays a model's characters out one after
+// another, so a bone belongs to the drawn character with the greatest first bone at or below it, whatever the order of
+// the draws; it gets that character's bone from last frame's match, and keeps the current one without a match, past
+// the end of last frame's window, or when no drawn character holds it.
+groupshared uint4 s_Results[64];
+
 [numthreads(64, 1, 1)]
-void Resolve(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= g_WindowBones * 3) return;
-  const uint4 current = asuint(g_Bones[id.x]);
-  g_Store.Store4(g_StoreOffset + id.x * 16, current);
-  const uint bone = id.x / 3;
+void Resolve(uint3 id : SV_DispatchThreadID, uint gtid : SV_GroupThreadID) {
+  const uint bone = id.x;
+  const bool active = bone < g_WindowBones;
+
   uint4 owner = uint4(kNone, 0, kNone, 0);
-  for (uint r = 0; r < g_ResultCount; ++r) {
-    const uint4 entry = g_Results.Load4((g_ResultBase + r) * 16);
-    // Of two parts of one character, the one with a match.
-    const bool better = owner.x == kNone || entry.x > owner.x || (entry.x == owner.x && owner.z == kNone);
-    if (entry.x <= bone && better) owner = entry;
+  for (uint base = 0; base < g_ResultCount; base += 64) {
+    const uint idx = base + gtid;
+    if (idx < g_ResultCount) s_Results[gtid] = g_Results.Load4((g_ResultBase + idx) * 16);
+    GroupMemoryBarrierWithGroupSync();
+    if (active) {
+      const uint tile = min(64u, g_ResultCount - base);
+      for (uint r = 0; r < tile; ++r) {
+        const uint4 entry = s_Results[r];
+        // Of two parts of one character, the one with a match.
+        const bool better = owner.x == kNone || entry.x > owner.x || (entry.x == owner.x && owner.z == kNone);
+        if (entry.x <= bone && better) owner = entry;
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
   }
-  const bool owned = owner.x != kNone;
-  const bool matched = owned && owner.z != kNone;
-  const uint offset = owned ? bone - owner.x : 0u;
-  const uint limit = matched ? min(owner.y, owner.w) : owner.y;
-  const uint row = matched ? min(offset, owner.w - 1) : 0u;
-  const uint4 stored = g_Store.Load4((matched ? owner.z : 0u) + row * 48 + (id.x % 3) * 16);
-  uint4 v = current;
-  if (offset < limit) {
-    if (matched) v = stored;
-    if (id.x % 3 == 0) v.w = asuint(asfloat(v.w) + g_TestOffset);  // the first row's translation
+  if (!active) return;
+
+  const uint base_row = bone * 3;
+  const uint4 cur0 = asuint(g_Bones[base_row]);
+  const uint4 cur1 = asuint(g_Bones[base_row + 1]);
+  const uint4 cur2 = asuint(g_Bones[base_row + 2]);
+  const uint store_off = g_StoreOffset + bone * 48;
+  g_Store.Store4(store_off, cur0);
+  g_Store.Store4(store_off + 16, cur1);
+  g_Store.Store4(store_off + 32, cur2);
+
+  uint4 v0 = cur0, v1 = cur1, v2 = cur2;
+  [branch]
+  if (owner.x != kNone) {
+    const uint offset = bone - owner.x;
+    const bool matched = owner.z != kNone;
+    const uint limit = matched ? min(owner.y, owner.w) : owner.y;
+    [branch]
+    if (offset < limit) {
+      // Root UAVs have no hardware bounds checks: keep both [branch] and a valid fallback address so FXC can never
+      // hoist a speculative load at owner.z = kNone (0xFFFFFFFF) into an out-of-bounds GPU page fault / hang.
+      [branch]
+      if (matched) {
+        const uint src = matched ? (owner.z + offset * 48) : 0u;
+        v0 = g_Store.Load4(src);
+        v1 = g_Store.Load4(src + 16);
+        v2 = g_Store.Load4(src + 32);
+      }
+      if (g_TestOffset != 0.0) v0.w = asuint(asfloat(v0.w) + g_TestOffset);  // the first row's translation
+    }
   }
-  g_Prev.Store4(id.x * 16, v);
+  const uint prev_off = bone * 48;
+  g_Prev.Store4(prev_off, v0);
+  g_Prev.Store4(prev_off + 16, v1);
+  g_Prev.Store4(prev_off + 32, v2);
 }
 
 // Once per frame after its last NPC draw: empties the next frame's table (one thread per slot) ...

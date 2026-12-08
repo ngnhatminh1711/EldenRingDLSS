@@ -19,6 +19,8 @@
 
 namespace erdlss {
 
+class SharedSrvRing;
+
 // One frame's camera from the game's scene constants (cbSceneParam). Matrices as the game stores them: column-major,
 // for row vectors (clip = (world - camera position) * view_proj), with the TAA jitter in them.
 struct FgCamera {
@@ -49,7 +51,8 @@ class FrameGeneration {
   // (sl.interposer.dll and its plugins, checked for NVIDIA's signature), initializes DLSS-G, Reflex and PCL for
   // `device` and installs the hooks for the calls from `reshade` (ReShade's module). Streamline's log goes to
   // `log_dir`. False when unavailable (status() says why); nothing is hooked then.
-  bool Init(ID3D12Device* device, const std::wstring& dir, const std::wstring& log_dir, HMODULE reshade, LogFn log);
+  bool Init(ID3D12Device* device, const std::wstring& dir, const std::wstring& log_dir, HMODULE reshade, LogFn log,
+            SharedSrvRing* shared_ring = nullptr);
   // At destroy_device, after the add-on's own NGX shut down: Streamline's shutdown ends NGX for the whole process.
   void Shutdown();
   // At process detach: puts the vtable slots back without calling Streamline.
@@ -73,13 +76,16 @@ class FrameGeneration {
   void TagScene(const FgSceneInputs& in);
 
   // At the game's final UI composite, which draws the UI layer (`ui`, in `ui_state`) over the finished scene into a
-  // `width` x `height` target of view format `format`. BeginUi makes the UI's alpha and stores the UI layer, then
-  // clears it so the composite draws the scene alone; the caller then redraws the composite into `*hudless` (an RTV)
-  // and calls EndUi, which puts the UI layer back and tags both images for this frame. Both leave the command list's
-  // pipeline state, root signature, descriptor heaps and targets changed.
+  // `width` x `height` target of view format `format`. When `use_backup` is false (default), BeginUi computes UI alpha
+  // directly from `ui` without copying or clearing it — the caller substitutes DummyUi() (1x1 transparent {0,0,0,1})
+  // in a cloned descriptor table for the HUD-less draw into `*hudless`, then calls EndUi. When `use_backup` is true,
+  // BeginUi falls back to backing up and clearing `ui` in place and EndUi restores it. Both leave the command list's
+  // compute pipeline state, compute root signature and descriptor heaps changed.
+  ID3D12Resource* DummyUi();
   bool BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state, DXGI_FORMAT format,
-               uint32_t width, uint32_t height, D3D12_CPU_DESCRIPTOR_HANDLE* hudless);
+               uint32_t width, uint32_t height, D3D12_CPU_DESCRIPTOR_HANDLE* hudless, bool use_backup = false);
   void EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state);
+  ID3D12DescriptorHeap* ui_srv_heap() const;
 
   // Around the swap chain's Present on the presenting thread, and at every ExecuteCommandLists.
   void BeforePresent();
@@ -90,12 +96,14 @@ class FrameGeneration {
 
  private:
   static constexpr uint32_t kHoldFrames = 30;
-  bool CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32_t height, const D3D12_RESOURCE_DESC& ui_desc);
+  bool CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32_t height, const D3D12_RESOURCE_DESC& ui_desc,
+                       bool need_backup);
   void ReleaseUiTargets();
   void Marker(uint32_t marker, uint32_t frame);
   void* Token(uint32_t frame);
 
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
   std::wstring dir_, log_dir_;  // Streamline keeps pointers to its paths
   std::atomic<bool> loaded_{false};
   std::atomic<int> mode_{0};
@@ -107,6 +115,10 @@ class FrameGeneration {
   std::atomic<bool> submit_marked_{false};
   std::atomic<uint32_t> max_generated_{1};  // DLSS-G's numFramesToGenerateMax
   std::atomic<bool> dynamic_supported_{false};
+
+  std::mutex token_mutex_;
+  uint32_t cached_token_frame_ = 0;
+  void* cached_token_ = nullptr;
 
   // Present thread only.
   int applied_mode_ = -2;  // last options sent (-2: none yet)
@@ -120,7 +132,8 @@ class FrameGeneration {
   std::string state_text_;  // under state_mutex_, like status_ once Streamline runs
   std::mutex state_mutex_;
 
-  // UI capture: the scene without the UI (in the composite's format), the UI's alpha and the stored UI layer.
+  // UI capture: the scene without the UI (in the composite's format), the UI's alpha, a 1x1 transparent dummy UI
+  // texture, and an optional full-size backup used only if descriptor-table cloning falls back.
   std::mutex ui_mutex_;
   ID3D12RootSignature* rs_ = nullptr;
   ID3D12PipelineState* alpha_pso_ = nullptr;
@@ -130,6 +143,8 @@ class FrameGeneration {
   ID3D12Resource* hudless_ = nullptr;
   ID3D12Resource* alpha_ = nullptr;
   ID3D12Resource* backup_ = nullptr;
+  ID3D12Resource* dummy_ui_ = nullptr;
+  bool dummy_ui_cleared_ = false;
   DXGI_FORMAT hudless_format_ = DXGI_FORMAT_UNKNOWN;
   uint32_t ui_width_ = 0, ui_height_ = 0;
   struct Retired {
@@ -137,8 +152,11 @@ class FrameGeneration {
     uint32_t frame;
   };
   std::vector<Retired> retired_;
+  std::atomic<bool> has_retired_{false};
   bool ui_failed_ = false;
   bool ui_busy_ = false;  // between BeginUi and EndUi
+  bool ui_used_backup_ = false;
+  bool ui_transitioned_ = false;
 
   std::string status_ = "off";
 };

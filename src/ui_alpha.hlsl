@@ -6,10 +6,12 @@
 Texture2D<float4> g_Ui : register(t0);
 RWTexture2D<unorm float> g_Alpha : register(u0);
 
+cbuffer Params : register(b0) {
+  uint2 g_Size;
+};
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-  uint width, height;
-  g_Alpha.GetDimensions(width, height);
-  if (id.x >= width || id.y >= height) return;
+  if (id.x >= g_Size.x || id.y >= g_Size.y) return;
   g_Alpha[id.xy] = 1.0 - g_Ui.Load(int3(id.xy, 0)).a;
 }

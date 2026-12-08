@@ -121,9 +121,28 @@ struct PendingEdit {
   float values[16] = {};
 };
 
+enum PipeFlag : uint16_t {
+  kPipeNone = 0,
+  kPipeAnim = 1u << 0,
+  kPipeAnimSkin = 1u << 1,
+  kPipeRtPost = 1u << 2,
+  kPipeRtAtrous = 1u << 3,
+  kPipeRtVarShadow = 1u << 4,
+  kPipeWind = 1u << 5,
+  kPipeSkin = 1u << 6,
+  kPipePort = 1u << 7,
+  kPipeReplaceable = 1u << 8,
+};
+
+struct PipelineMeta {
+  Pass pass = Pass::kOther;
+  uint16_t flags = kPipeNone;
+};
+
 struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   pipeline current = {0};
   Pass pass = Pass::kOther;
+  uint16_t pipe_flags = kPipeNone;
   int scene_attempts = 0;
   bool scene_valid = false;
   SceneParams scene;
@@ -170,6 +189,37 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   // The current group's animation dispatches ran or were skipped; its refit follows them (refitting vertices the
   // animation did not write this frame made leaf shadows pop).
   bool rt_group_animated = false, rt_group_anim_skipped = false;
+
+  void Reset() {
+    current = {0};
+    pass = Pass::kOther;
+    pipe_flags = kPipeNone;
+    scene_attempts = 0;
+    scene_valid = false;
+    depth = depth_copy = {0};
+    dlss_applied = taa_passthrough = post_fix = false;
+    post_scale[0] = post_scale[1] = 1.0f;
+    out_width = out_height = 0;
+    signature = 0;
+    signed_ = has_taa = has_ui = dual = false;
+    first_target = 0;
+    kind_state = -1;
+    pred_slot = 0;
+    edits.clear();
+    wind_scene = wind_frame = wind_prev = 0;
+    wind_streams_bound = tree_wind_patched = false;
+    tree_batch = -1;
+    tree_jobs.clear();
+    skin_jobs.clear();
+    skin_scope = 0;
+    index_va = 0;
+    prof_dirty = true;
+    prof_draws = 0;
+    prof_kind = 0;
+    prof_pipeline = 0;
+    rt_group = 0;
+    rt_group_keep = rt_group_animated = rt_group_anim_skipped = false;
+  }
 };
 
 struct Config {
@@ -227,6 +277,7 @@ struct Config {
   bool flip_jitter_y = false;
   bool flip_motion = false;
   bool use_depth_copy = false;
+  bool remote_control = false;  // dev remote.txt polling (off by default to avoid periodic filesystem syscalls)
 };
 
 constexpr float kMinRenderScale = 0.33f;
@@ -309,7 +360,12 @@ std::string g_wind_error;  // first error, under g_wind_mutex
 std::mutex g_dlss_mutex;
 
 std::shared_mutex g_pipeline_mutex;
-std::unordered_map<uint64_t, Pass> g_pipelines;
+std::unordered_map<uint64_t, PipelineMeta> g_pipelines;
+
+void SetPipelineFlag(uint64_t pipeline, uint16_t flag) {
+  std::unique_lock lock(g_pipeline_mutex);
+  g_pipelines[pipeline].flags |= flag;
+}
 
 std::mutex g_scene_mutex;
 SceneParams g_scene;  // most recent valid scene constants, for command lists without their own
@@ -354,6 +410,9 @@ std::atomic<uint32_t> g_jitter_phases{0};   // development (remote "jitter <phas
 // after the TAA with render-size viewports and constants before the TAA even runs (docs/recon.md, round 4), so each
 // one recorded after the TAA in its command list is corrected as it is recorded (CorrectPostPass), and the buffers
 // they read that the scene rendered at the render size are stretched to full size first (stretch.hpp).
+// Shared shader-visible CBV/SRV/UAV descriptor ring used by Stretch, ObjectBlur, WaterSsr, RrGuides, AoUpscale and
+// FrameGeneration so consecutive add-on passes reuse one heap without redundant SetDescriptorHeaps switches.
+erdlss::SharedSrvRing g_shared_srv_ring;
 erdlss::Stretch g_stretch;
 bool g_stretch_failed = false;
 bool g_post_fix = true;                       // development (remote "postfix on|off")
@@ -362,6 +421,9 @@ bool g_stretch_inputs = true;                 // development (remote "stretch on
 // TAA ran it (the game's ray tracing denoiser passes its input through meanwhile).
 erdlss::RrGuides g_rr_guides;
 bool g_rr_guides_failed = false;
+erdlss::AoUpscale g_ao_upscale;
+bool g_ao_upscale_failed = false;
+std::atomic<uint64_t> g_ao_upscales{0};
 std::atomic<uint64_t> g_guides_frame{0}, g_guides_runs{0};
 std::atomic<bool> g_rr_active{false};
 std::atomic<uint64_t> g_rr_last_frame{0};
@@ -443,6 +505,7 @@ struct Watched {
   std::atomic<uint32_t> usage{0};  // resource_usage, 0 = no barrier seen yet
 };
 Watched g_watched[12];
+std::mutex g_watched_mutex;
 // ReShade calls destroy_resource before Release. Serialize cache use with invalidation; recursive because native
 // passes can create/destroy their own resources and reenter the callbacks on the same thread.
 std::recursive_mutex g_resource_cache_mutex;
@@ -450,25 +513,26 @@ std::atomic<bool> g_track_resource_states{false};
 
 void Watch(uint64_t res) {
   if (res == 0) return;
-  std::lock_guard lock(g_resource_cache_mutex);
+  std::lock_guard lock(g_watched_mutex);
   for (Watched& w : g_watched)
-    if (w.res.load() == res) return;
+    if (w.res.load(std::memory_order_relaxed) == res) return;
   for (int round = 0; round < 2; ++round) {
     for (Watched& w : g_watched) {
       uint64_t expected = 0;
       if (w.res.compare_exchange_strong(expected, res)) {
-        w.usage = 0;
+        w.usage.store(0, std::memory_order_relaxed);
         return;
       }
     }
-    for (Watched& w : g_watched) w.res = 0;  // full: the game recreated its targets; start over
+    for (Watched& w : g_watched) w.res.store(0, std::memory_order_relaxed);  // full: the game recreated its targets; start over
   }
 }
 
 resource_usage WatchedUsage(uint64_t res) {
-  std::lock_guard lock(g_resource_cache_mutex);
+  std::lock_guard lock(g_watched_mutex);
   for (const Watched& w : g_watched)
-    if (w.res.load() == res) return static_cast<resource_usage>(w.usage.load());
+    if (w.res.load(std::memory_order_relaxed) == res)
+      return static_cast<resource_usage>(w.usage.load(std::memory_order_relaxed));
   return resource_usage::undefined;
 }
 
@@ -513,6 +577,7 @@ struct Retired {
   uint64_t frame;
 };
 std::vector<Retired> g_retired;
+std::atomic<bool> g_has_retired{false};
 
 // The tonemapper's exposure (cbSceneParam.SC_SceneExposure, equal to cbToneMap.g_ToneMapSceneLumScale) for DLSS,
 // uploaded every frame through a small ring in an upload heap.
@@ -529,6 +594,7 @@ pipeline g_mask_pipeline = {0};
 bool g_mask_failed = false;
 resource g_mask = {0};
 resource_view g_mask_uav = {0};
+std::mutex g_stencil_views_mutex;
 std::unordered_map<uint64_t, resource_view> g_stencil_views;  // stencil copy -> its R8_UINT view
 
 float g_applied_mip_bias = 0.0f;  // bias in effect for this session (fixed at startup)
@@ -559,6 +625,8 @@ struct MaterialVs {
   pipeline_layout layout = {0};
   bool reads_time = false;
   bool reads_forces = false;
+  bool is_tree = false;
+  uint32_t name_hash = 0;
 };
 std::shared_mutex g_material_mutex;
 std::unordered_map<uint64_t, MaterialVs> g_material_vs;  // pipeline -> its material vertex shader
@@ -707,6 +775,7 @@ void LoadConfig() {
   g_config.flip_jitter_y = ReadInt(L"FlipJitterY", 0) != 0;
   g_config.flip_motion = ReadInt(L"FlipMotion", 0) != 0;
   g_config.use_depth_copy = ReadInt(L"UseDepthCopy", 0) != 0;
+  g_config.remote_control = ReadInt(L"RemoteControl", 0) != 0;
   g_track_resource_states = g_config.render_scale < 1.0f || g_config.object_blur || g_config.frame_generation != 0;
 }
 
@@ -747,6 +816,21 @@ bool Contains(const shader_desc* shader, std::string_view needle) {
   return code.find(needle) != std::string_view::npos;
 }
 
+// Extracts a small slice ending at the embedded .pdb path (typically ~100 bytes) so Classify scans ~256 bytes
+// instead of the full 20-50 KB shader blob 19 times; falls back to the full blob when no .pdb path is present.
+std::string_view ShaderDebugSlice(const shader_desc* shader, std::string_view ext) {
+  if (shader == nullptr || shader->code == nullptr || shader->code_size == 0) return {};
+  const std::string_view code(static_cast<const char*>(shader->code), shader->code_size);
+  const size_t end = code.find(ext);
+  if (end == std::string_view::npos) return code;
+  const size_t begin = end > 256 ? end - 256 : 0;
+  return code.substr(begin, end - begin + ext.size());
+}
+
+bool ContainsText(std::string_view text, std::string_view needle) {
+  return !text.empty() && text.find(needle) != std::string_view::npos;
+}
+
 Pass Classify(uint32_t count, const pipeline_subobject* subobjects) {
   const shader_desc* vs = nullptr;
   const shader_desc* ps = nullptr;
@@ -756,25 +840,37 @@ Pass Classify(uint32_t count, const pipeline_subobject* subobjects) {
     else if (subobjects[i].type == pipeline_subobject_type::pixel_shader)
       ps = static_cast<const shader_desc*>(subobjects[i].data);
   }
-  if (Contains(ps, "\\PostProcess\\TempAA")) return Pass::kTaa;
-  if (Contains(ps, "\\PostProcess\\StencilAndMotionVectorPreprocess")) return Pass::kMotionPrep;
-  if (Contains(ps, "\\PostProcess\\SharpenFilter")) return Pass::kSharpen;
-  if (Contains(ps, "\\PostProcess\\ToneMap_")) return Pass::kToneMap;
-  if (Contains(ps, "GXSimple_BlendUI")) return Pass::kBlendUi;  // final composite: the UI over the finished scene
-  if (Contains(ps, "EmissiveToGlowPS")) return Pass::kEmissiveGlow;
-  if (Contains(ps, "LensSimu2_ComputeCoC")) return Pass::kDofCoc;
-  if (Contains(ps, "GXLightAcc_DDirLightShadowed")) return Pass::kLightDir;
-  if (Contains(ps, "ScreenSpaceAO2_SeparatedReProj")) return Pass::kAoReproj;
-  if (Contains(ps, "ScreenSpaceAO2_BilateralUpScale")) return Pass::kAoUpscale;
-  if (Contains(ps, "MotionBlurWriteCMBVelocity")) return Pass::kCameraMotion;
-  if (Contains(ps, "MotionBlur_WriteVelocityAndDepthPack_DownScale")) return Pass::kMotionBlur;
-  if (Contains(ps, "DepthScale2x2OutputDepth")) return Pass::kDepthHalf;
-  if (Contains(ps, "GXSsrConvertDepth")) return Pass::kSsrConvert;
-  if (Contains(ps, "GXSsrTexDownScale")) return Pass::kSsrDown;
-  if (Contains(ps, "GXSsrTexBlur2")) return Pass::kSsrBlur;
-  if (Contains(ps, "_FwdSsr")) return Pass::kSsrWater;
-  if (Contains(vs, "_Velo")) return Pass::kScene;
-  if (Contains(ps, "_Fwd")) return Pass::kForward;
+  const std::string_view ps_text = ShaderDebugSlice(ps, ".ppo.pdb");
+  if (!ps_text.empty()) {
+    if (ContainsText(ps_text, "\\PostProcess\\")) {
+      if (ContainsText(ps_text, "\\PostProcess\\TempAA")) return Pass::kTaa;
+      if (ContainsText(ps_text, "\\PostProcess\\StencilAndMotionVectorPreprocess")) return Pass::kMotionPrep;
+      if (ContainsText(ps_text, "\\PostProcess\\SharpenFilter")) return Pass::kSharpen;
+      if (ContainsText(ps_text, "\\PostProcess\\ToneMap_")) return Pass::kToneMap;
+    }
+    if (ContainsText(ps_text, "GXSimple_BlendUI")) return Pass::kBlendUi;  // final composite: the UI over the finished scene
+    if (ContainsText(ps_text, "EmissiveToGlowPS")) return Pass::kEmissiveGlow;
+    if (ContainsText(ps_text, "LensSimu2_ComputeCoC")) return Pass::kDofCoc;
+    if (ContainsText(ps_text, "GXLightAcc_DDirLightShadowed")) return Pass::kLightDir;
+    if (ContainsText(ps_text, "ScreenSpaceAO2_")) {
+      if (ContainsText(ps_text, "ScreenSpaceAO2_SeparatedReProj")) return Pass::kAoReproj;
+      if (ContainsText(ps_text, "ScreenSpaceAO2_BilateralUpScale")) return Pass::kAoUpscale;
+    }
+    if (ContainsText(ps_text, "MotionBlur")) {
+      if (ContainsText(ps_text, "MotionBlurWriteCMBVelocity")) return Pass::kCameraMotion;
+      if (ContainsText(ps_text, "MotionBlur_WriteVelocityAndDepthPack_DownScale")) return Pass::kMotionBlur;
+    }
+    if (ContainsText(ps_text, "DepthScale2x2OutputDepth")) return Pass::kDepthHalf;
+    if (ContainsText(ps_text, "GXSsr")) {
+      if (ContainsText(ps_text, "GXSsrConvertDepth")) return Pass::kSsrConvert;
+      if (ContainsText(ps_text, "GXSsrTexDownScale")) return Pass::kSsrDown;
+      if (ContainsText(ps_text, "GXSsrTexBlur2")) return Pass::kSsrBlur;
+    }
+    if (ContainsText(ps_text, "_FwdSsr")) return Pass::kSsrWater;
+  }
+  const std::string_view vs_text = ShaderDebugSlice(vs, ".vpo.pdb");
+  if (ContainsText(vs_text, "_Velo")) return Pass::kScene;
+  if (ContainsText(ps_text, "_Fwd")) return Pass::kForward;
   return Pass::kOther;
 }
 
@@ -872,7 +968,10 @@ std::string Describe(device* dev, resource res) {
 // --- DLSS --------------------------------------------------------------------------------------------------
 
 void RetireOutput() {
-  if (g_output != 0) g_retired.push_back({g_output, g_frame.load()});
+  if (g_output != 0) {
+    g_retired.push_back({g_output, g_frame.load()});
+    g_has_retired.store(true, std::memory_order_relaxed);
+  }
   g_output = {0};
   g_output_width = g_output_height = 0;
 }
@@ -925,6 +1024,21 @@ void UploadExposure(command_list* cmd_list, float exposure) {
   cmd_list->barrier(g_exposure, resource_usage::copy_dest, resource_usage::shader_resource);
 }
 
+// Binds contiguous non-zero descriptor tables via ReShade's API so opaque D3D12 handles are translated accurately
+// and ReShade's cached root signature stays in sync without per-table call overhead.
+void BindDescriptorTablesBatched(command_list* cmd_list, shader_stage stages, pipeline_layout layout,
+                                 const descriptor_table* tables, size_t count) {
+  size_t i = 0;
+  while (i < count) {
+    while (i < count && tables[i] == 0) ++i;
+    const size_t start = i;
+    while (i < count && tables[i] != 0) ++i;
+    if (i > start)
+      cmd_list->bind_descriptor_tables(stages, layout, static_cast<uint32_t>(start), static_cast<uint32_t>(i - start),
+                                       tables + start);
+  }
+}
+
 // NGX records its own descriptor heaps, compute root signature and pipeline state into the game's command
 // list. Put the game's back: descriptor heaps and compute root signature directly (ReShade still believes the
 // game's are bound), then every descriptor table the game has set and its current pipeline.
@@ -944,7 +1058,9 @@ void RestoreState(command_list* cmd_list, const CmdData& data) {
       if (h == nullptr) continue;
       const int slot = h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0;
       if (heaps[slot] == nullptr) heaps[slot] = h;
+      if (heaps[0] != nullptr && heaps[1] != nullptr) break;
     }
+    if (heaps[0] != nullptr && heaps[1] != nullptr) break;
   }
   ID3D12DescriptorHeap* bound[2];
   UINT count = 0;
@@ -956,8 +1072,7 @@ void RestoreState(command_list* cmd_list, const CmdData& data) {
     if (tables.first == 0) continue;
     if ((stages & shader_stage::all_compute) != 0)
       native->SetComputeRootSignature(reinterpret_cast<ID3D12RootSignature*>(tables.first.handle));
-    for (uint32_t i = 0; i < tables.second.size(); ++i)
-      if (tables.second[i] != 0) cmd_list->bind_descriptor_tables(stages, tables.first, i, 1, &tables.second[i]);
+    BindDescriptorTablesBatched(cmd_list, stages, tables.first, tables.second.data(), tables.second.size());
   }
   if (data.current != 0) cmd_list->bind_pipeline(pipeline_stage::all, data.current);
 }
@@ -1117,8 +1232,11 @@ void CopyFinalImage(effect_runtime* runtime) {
 }
 
 void DestroyMask(device* dev) {
-  for (const auto& [res, view] : g_stencil_views) dev->destroy_resource_view(view);
-  g_stencil_views.clear();
+  {
+    std::lock_guard lock(g_stencil_views_mutex);
+    for (const auto& [res, view] : g_stencil_views) dev->destroy_resource_view(view);
+    g_stencil_views.clear();
+  }
   if (g_mask_uav != 0) dev->destroy_resource_view(g_mask_uav);
   if (g_mask != 0) dev->destroy_resource(g_mask);
   g_mask_uav = {0};
@@ -1171,16 +1289,22 @@ bool BuildMask(command_list* cmd_list, resource stencil, uint32_t width, uint32_
   if (format_to_typeless(sd.texture.format) != format::r8_typeless || sd.texture.width != width ||
       sd.texture.height != height || !EnsureMask(dev, width, height))
     return false;
-  resource_view& view = g_stencil_views[stencil.handle];
-  if (view == 0 && !dev->create_resource_view(stencil, resource_usage::shader_resource,
-                                              resource_view_desc(format::r8_uint), &view)) {
-    g_stencil_views.erase(stencil.handle);
-    return false;
+  resource_view view = {0};
+  {
+    std::lock_guard lock(g_stencil_views_mutex);
+    resource_view& slot = g_stencil_views[stencil.handle];
+    if (slot == 0 && !dev->create_resource_view(stencil, resource_usage::shader_resource,
+                                                resource_view_desc(format::r8_uint), &slot)) {
+      g_stencil_views.erase(stencil.handle);
+      return false;
+    }
+    view = slot;
   }
   const struct {
     float strength;
-    uint32_t object_class, everything, unused;
-  } constants = {g_config.vegetation_mask, kVegetationClass, g_config.mask_everything ? 1u : 0u, 0u};
+    uint32_t object_class, everything, packed_size;
+  } constants = {g_config.vegetation_mask, kVegetationClass, g_config.mask_everything ? 1u : 0u,
+                 (width & 0xFFFFu) | ((height & 0xFFFFu) << 16)};
   cmd_list->bind_pipeline(pipeline_stage::all_compute, g_mask_pipeline);
   cmd_list->push_constants(shader_stage::compute, g_mask_layout, 0, 0, 4, &constants);
   cmd_list->push_descriptors(shader_stage::compute, g_mask_layout, 1,
@@ -1287,6 +1411,19 @@ void CheckJitter(float scene_x, float scene_y, float* out_x, float* out_y) {
   *out_y = (g_config.flip_jitter_y ? -1.0f : 1.0f) * cand[best][1];
 }
 
+// Copies `src` (in `src_state`) into `dst` (in `dst_state`) with batched pre- and post-copy barriers.
+inline void CopyResourceBatched(command_list* cmd_list, resource src, resource_usage src_state, resource dst,
+                                resource_usage dst_state) {
+  const resource res[2] = {src, dst};
+  const resource_usage pre_old[2] = {src_state, dst_state};
+  const resource_usage pre_new[2] = {resource_usage::copy_source, resource_usage::copy_dest};
+  cmd_list->barrier(2, res, pre_old, pre_new);
+  cmd_list->copy_resource(src, dst);
+  const resource_usage post_old[2] = {resource_usage::copy_source, resource_usage::copy_dest};
+  const resource_usage post_new[2] = {src_state, dst_state};
+  cmd_list->barrier(2, res, post_old, post_new);
+}
+
 // Upscaling: replaces the TAA draw by a copy of its input into its target (the next frame's history, and whatever
 // else reads it, gets the current image) and records the DLSS inputs for FinishUpscale. Under g_dlss_mutex.
 bool PassThroughTaa(command_list* cmd_list, CmdData& data, resource color, resource target, resource motion,
@@ -1298,11 +1435,7 @@ bool PassThroughTaa(command_list* cmd_list, CmdData& data, resource color, resou
   const resource_desc dd = dev->get_resource_desc(depth);
   if (dd.texture.width != width || dd.texture.height != height) return false;
 
-  cmd_list->barrier(color, resource_usage::shader_resource, resource_usage::copy_source);
-  cmd_list->barrier(target, resource_usage::render_target, resource_usage::copy_dest);
-  cmd_list->copy_resource(color, target);
-  cmd_list->barrier(target, resource_usage::copy_dest, resource_usage::render_target);
-  cmd_list->barrier(color, resource_usage::copy_source, resource_usage::shader_resource);
+  CopyResourceBatched(cmd_list, color, resource_usage::shader_resource, target, resource_usage::render_target);
 
   g_upscale.depth = depth;
   g_upscale.motion = motion;
@@ -1329,7 +1462,7 @@ void StretchPostInputs(command_list* cmd_list, CmdData& data, uint32_t width, ui
   device* const dev = cmd_list->get_device();
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   if (!g_stretch.ready() && !g_stretch_failed &&
-      !g_stretch.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
+      !g_stretch.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()), &g_shared_srv_ring)) {
     g_stretch_failed = true;
     Log(reshade::log::level::error, "Stretch passes unavailable: " + g_stretch.status());
   }
@@ -1339,6 +1472,7 @@ void StretchPostInputs(command_list* cmd_list, CmdData& data, uint32_t width, ui
   const uint64_t inputs[] = {depth.handle, depth_copy.handle, g_motion_src.load(), g_emissive.load(),
                              g_half_depth.load()};
   uint32_t stretched = 0, skipped = 0;
+  bool heap_bound = false;
   for (const uint64_t res : inputs) {
     if (res == 0) continue;
     Watch(res);
@@ -1347,11 +1481,15 @@ void StretchPostInputs(command_list* cmd_list, CmdData& data, uint32_t width, ui
     // The share of this texture the scene used (the half-size depth is half the output size).
     const auto w = static_cast<uint32_t>(std::lround(double(d.texture.width) * in_width / width));
     const auto h = static_cast<uint32_t>(std::lround(double(d.texture.height) * in_height / height));
+    const uint64_t before_runs = g_stretch.runs();
     if (g_stretch_failed || usage == resource_usage::undefined ||
-        !g_stretch.Run(native, reinterpret_cast<ID3D12Resource*>(res), ToD3D12(usage), w, h))
+        !g_stretch.Run(native, reinterpret_cast<ID3D12Resource*>(res), ToD3D12(usage), w, h, !heap_bound,
+                       g_frame.load(std::memory_order_relaxed))) {
       ++skipped;
-    else
+    } else {
       ++stretched;
+      if (g_stretch.runs() != before_runs) heap_bound = true;
+    }
   }
   RestoreTaaState(cmd_list, data);
   static uint32_t last_stretched = ~0u;
@@ -1469,7 +1607,7 @@ struct ParticleSlots {
   int scans = 0;
   std::vector<SizeSlot> slots;
 };
-std::mutex g_particle_slots_mutex;
+std::shared_mutex g_particle_slots_mutex;
 std::unordered_map<uint64_t, ParticleSlots> g_particle_slots;  // by pipeline
 std::atomic<bool> g_particle_sizes{true};
 std::atomic<uint64_t> g_particle_size_fixes{0};
@@ -1502,21 +1640,36 @@ bool FixParticleSizes(command_list* cmd_list, uint64_t pipeline, const std::stri
   const auto reciprocal_pair = [](const float* v, float w, float h) {
     return v[0] > 0.0f && v[1] > 0.0f && std::fabs(v[0] * w - 1.0f) < 2e-3f && std::fabs(v[1] * h - 1.0f) < 2e-3f;
   };
-  std::vector<SizeSlot> slots;
+  SizeSlot inline_slots[16];
+  size_t inline_count = 0;
+  std::vector<SizeSlot> overflow_slots;
   bool scan = false;
   {
-    std::lock_guard lock(g_particle_slots_mutex);
-    ParticleSlots& p = g_particle_slots[pipeline];
-    scan = p.scans < 4;
-    if (scan) ++p.scans;
-    slots = p.slots;
+    std::shared_lock rlock(g_particle_slots_mutex);
+    const auto it = g_particle_slots.find(pipeline);
+    if (it != g_particle_slots.end() && it->second.scans >= 4) {
+      const auto& src = it->second.slots;
+      if (src.size() <= 16) {
+        inline_count = src.size();
+        for (size_t i = 0; i < inline_count; ++i) inline_slots[i] = src[i];
+      } else {
+        overflow_slots = src;
+      }
+    } else {
+      rlock.unlock();
+      std::unique_lock wlock(g_particle_slots_mutex);
+      ParticleSlots& p = g_particle_slots[pipeline];
+      scan = p.scans < 4;
+      if (scan) ++p.scans;
+      overflow_slots = p.slots;
+    }
   }
   if (scan) {
-    const std::vector<shader_stage> stages =
-        compute ? std::vector<shader_stage>{shader_stage::compute}
-                : std::vector<shader_stage>{shader_stage::vertex, shader_stage::pixel};
+    const shader_stage stages_arr[2] = {compute ? shader_stage::compute : shader_stage::vertex, shader_stage::pixel};
+    const size_t stage_count = compute ? 1 : 2;
     std::vector<float> v;
-    for (const shader_stage stage : stages)
+    for (size_t si = 0; si < stage_count; ++si) {
+      const shader_stage stage = stages_arr[si];
       for (uint32_t reg = 0; reg < 4; ++reg) {
         if (!ReadBoundConstants(cmd_list, stage, reg, &v)) continue;
         for (size_t i = 0; i + 1 < v.size(); ++i) {
@@ -1528,10 +1681,10 @@ bool FixParticleSizes(command_list* cmd_list, uint64_t pipeline, const std::stri
           const auto same = [&s](const SizeSlot& o) {
             return o.stage == s.stage && o.reg == s.reg && o.offset == s.offset;
           };
-          bool known = std::any_of(slots.begin(), slots.end(), same);
+          bool known = std::any_of(overflow_slots.begin(), overflow_slots.end(), same);
           if (!known && !half) {
-            slots.push_back(s);
-            std::lock_guard lock(g_particle_slots_mutex);
+            overflow_slots.push_back(s);
+            std::unique_lock wlock(g_particle_slots_mutex);
             std::vector<SizeSlot>& kept = g_particle_slots[pipeline].slots;
             if (std::none_of(kept.begin(), kept.end(), same)) kept.push_back(s);
           }
@@ -1547,15 +1700,20 @@ bool FixParticleSizes(command_list* cmd_list, uint64_t pipeline, const std::stri
           ++i;  // the pair's second float
         }
       }
+    }
   }
+  const SizeSlot* const slot_ptr = overflow_slots.empty() ? inline_slots : overflow_slots.data();
+  const size_t slot_count = overflow_slots.empty() ? inline_count : overflow_slots.size();
   bool fixed = false;
-  for (const SizeSlot& s : slots)
+  for (size_t i = 0; i < slot_count; ++i) {
+    const SizeSlot& s = slot_ptr[i];
     fixed |= EditBoundConstants(cmd_list, s.stage, s.reg, s.offset, 2, [&](float* v) {
       if (s.reciprocal ? !reciprocal_pair(v, rw, rh) : !near_pair(v, rw, rh)) return false;
       v[0] = s.reciprocal ? 1.0f / ow : ow;
       v[1] = s.reciprocal ? 1.0f / oh : oh;
       return true;
     });
+  }
   if (fixed) ++g_particle_size_fixes;
   return fixed;
 }
@@ -1595,6 +1753,17 @@ struct Predicates {
     mapped = static_cast<uint64_t*>(data);
     std::memset(mapped, 0, kSlots * sizeof(uint64_t));
     return true;
+  }
+
+  void Shutdown() {
+    std::lock_guard lock(mutex);
+    if (buffer != nullptr) {
+      buffer->Unmap(0, nullptr);
+      buffer->Release();
+      buffer = nullptr;
+    }
+    mapped = nullptr;
+    failed = false;
   }
 };
 Predicates g_predicates;
@@ -1715,53 +1884,74 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
         return true;
       });
   if (particles) {
-    // Effects that read a copy of the screen (the heat distortion GXFfxdistortion*, the radial blur of a breaking jar
-    // GXFfxradialBlur) sample it inside g_resolveRectUV (PSCommonBuffer byte 16: min u, v, max u, v), which the engine
-    // gives in the scene's share; the copy is full size after DLSS. Scaled for every particle pipeline while
-    // g_dynamicResolution_UVScale still shows the share (it is set to 1 just below), if the rectangle lies inside the
-    // share (unused, it holds 1s or zeros). Only the distortion was corrected until 2026-10-23, when the jar's radial
-    // blur smeared a box of the wrong part of the screen at 50%.
-    bool share = false;
-    EditBoundConstants(cmd_list, shader_stage::pixel, 0, 816, 2, [&share](float* v) {
-      share = IsShare(v[0]) && IsShare(v[1]);
-      return false;
-    });
-    if (share && g_screen_rect_fix.load()) {
-      float before[4] = {};
-      const bool scaled = EditBoundConstants(cmd_list, shader_stage::pixel, 0, 16, 4, [&](float* v) {
-        if (v[0] < 0.0f || v[1] < 0.0f || v[0] > v[2] || v[1] > v[3] || v[2] > sx + 1e-3f || v[3] > sy + 1e-3f ||
-            (v[2] == 0.0f && v[3] == 0.0f))
-          return false;
-        std::memcpy(before, v, sizeof(before));
-        v[0] /= sx, v[1] /= sy, v[2] /= sx, v[3] /= sy;
-        return true;
-      });
-      fixed |= scaled;
-      if (scaled) NoteScreenRect(name, before, sx, sy);
+    // Combine the 3 pixel b0 maps (read byte 816, optional edit byte 16 g_resolveRectUV, edit byte 816
+    // g_dynamicResolution_UVScale) into a single map_buffer_region call per particle draw.
+    buffer_range ps_b0 = {};
+    int ps_at = 0;
+    if (BoundConstantRange(cmd_list, shader_stage::pixel, 0, &ps_b0, ps_at) && ps_b0.size >= 832) {
+      void* mapped = nullptr;
+      if (dev->map_buffer_region(ps_b0.buffer, ps_b0.offset, 832, map_access::read_write, &mapped)) {
+        auto* const bytes = static_cast<uint8_t*>(mapped);
+        float uv_scale[4];
+        std::memcpy(uv_scale, bytes + 816, sizeof(uv_scale));
+        const bool share = IsShare(uv_scale[0]) && IsShare(uv_scale[1]);
+        if (share && g_screen_rect_fix.load(std::memory_order_relaxed)) {
+          float rect_uv[4];
+          std::memcpy(rect_uv, bytes + 16, sizeof(rect_uv));
+          if (!(rect_uv[0] < 0.0f || rect_uv[1] < 0.0f || rect_uv[0] > rect_uv[2] || rect_uv[1] > rect_uv[3] ||
+                rect_uv[2] > sx + 1e-3f || rect_uv[3] > sy + 1e-3f || (rect_uv[2] == 0.0f && rect_uv[3] == 0.0f))) {
+            const float before[4] = {rect_uv[0], rect_uv[1], rect_uv[2], rect_uv[3]};
+            rect_uv[0] /= sx, rect_uv[1] /= sy, rect_uv[2] /= sx, rect_uv[3] /= sy;
+            if (t_defer != nullptr) {
+              PendingEdit pending;
+              pending.buffer = ps_b0.buffer;
+              pending.offset = ps_b0.offset + 16;
+              pending.count = 4;
+              std::memcpy(pending.values, rect_uv, sizeof(rect_uv));
+              t_defer->push_back(pending);
+            } else {
+              std::memcpy(bytes + 16, rect_uv, sizeof(rect_uv));
+            }
+            fixed = true;
+            NoteScreenRect(name, before, sx, sy);
+          }
+        }
+        if (share && uv_scale[2] == 1.0f && uv_scale[3] == 1.0f) {
+          uv_scale[0] = uv_scale[1] = 1.0f;
+          if (t_defer != nullptr) {
+            PendingEdit pending;
+            pending.buffer = ps_b0.buffer;
+            pending.offset = ps_b0.offset + 816;
+            pending.count = 4;
+            std::memcpy(pending.values, uv_scale, sizeof(uv_scale));
+            t_defer->push_back(pending);
+          } else {
+            std::memcpy(bytes + 816, uv_scale, sizeof(uv_scale));
+          }
+          fixed = true;
+        }
+        dev->unmap_buffer_region(ps_b0.buffer);
+      }
     }
-    // PSCommonBuffer (pixel b0): g_dynamicResolution_UVScale (byte 816) = (share x, share y, 1, 1).
-    fixed |= EditBoundConstants(cmd_list, shader_stage::pixel, 0, 816, 4, [](float* v) {
-      if (!IsShare(v[0]) || !IsShare(v[1]) || v[2] != 1.0f || v[3] != 1.0f) return false;
-      v[0] = v[1] = 1.0f;
-      return true;
-    });
     // VSCommonBuffer (vertex b0) of the point sprites: g_screenSize and g_recScreenSize (bytes 208, 216) and the
     // tile lighting's screenSize (608: size and its reciprocal).
+    const float rw = std::round(out_w * sx), rh = std::round(out_h * sy);
     const auto render_size = [&](const float* v) {
-      return std::fabs(v[0] - std::round(out_w * sx)) <= 1.0f && std::fabs(v[1] - std::round(out_h * sy)) <= 1.0f;
+      return std::fabs(v[0] - rw) <= 1.0f && std::fabs(v[1] - rh) <= 1.0f;
     };
-    // (The distortion's vertex constants have the same tile lighting screenSize at 608.)
-    if (name.find("PointSprite") != std::string::npos || name.find("distortion") != std::string::npos)
-      for (const uint32_t offset : name.find("PointSprite") != std::string::npos ? std::vector<uint32_t>{208u, 608u}
-                                                                                    : std::vector<uint32_t>{608u})
-        fixed |= EditBoundConstants(cmd_list, shader_stage::vertex, 0, offset, 4, [&](float* v) {
+    const bool is_point_sprite = name.find("PointSprite") != std::string::npos;
+    if (is_point_sprite || name.find("distortion") != std::string::npos) {
+      const uint32_t offsets[2] = {208u, 608u};
+      const size_t first_idx = is_point_sprite ? 0 : 1;
+      for (size_t oi = first_idx; oi < 2; ++oi)
+        fixed |= EditBoundConstants(cmd_list, shader_stage::vertex, 0, offsets[oi], 4, [&](float* v) {
           if (!render_size(v)) return false;
           v[0] = out_w, v[1] = out_h, v[2] = 1.0f / out_w, v[3] = 1.0f / out_h;
           return true;
         });
+    }
     // The render size anywhere else in their constants.
-    fixed |= FixParticleSizes(cmd_list, data.current.handle, name, false, std::round(out_w * sx),
-                              std::round(out_h * sy), out_w, out_h);
+    fixed |= FixParticleSizes(cmd_list, data.current.handle, name, false, rw, rh, out_w, out_h);
   }
   // The heat distortion's screen copy (PointSampleColor1 before each GXFfxdistortion* draw) copies one particle's
   // rectangle: a full-size viewport with a scissor in the scene's share. Scaled with g_resolveRectUV.
@@ -1840,14 +2030,21 @@ void TagFrameGeneration(command_list* cmd_list, resource depth, resource motion,
   g_fg.TagScene(in);
 }
 
+void CheckDeviceRemoved();
+
 // Returns true when DLSS replaced the draw. `screen` is CB_AA's g_vScreenPercentage: the share of the targets the
-// scene was rendered into (top-left), below 1 with the engine's dynamic resolution.
-bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
+// scene was rendered into (top-left), below 1 with the engine's dynamic resolution. When `taa_dirty` is true, earlier
+// pre-TAA passes (ResolveWind / MergeWind / ObjectBlurTransform) modified GPU state and it will be restored once.
+bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bool taa_dirty) {
+  const auto finish = [&](bool replaced) -> bool {
+    if (taa_dirty) RestoreTaaState(cmd_list, data);
+    return replaced;
+  };
   RrEvaluation rr_evaluation;
   const uint64_t draw = ++g_taa_draws;
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
-  if (state == nullptr || state->render_targets.empty()) return false;
+  if (state == nullptr || state->render_targets.empty()) return finish(false);
 
   std::unique_lock resource_lock(g_resource_cache_mutex);
   const resource color = BoundResource(cmd_list, shader_stage::pixel, 0);   // SourceTex
@@ -1908,16 +2105,18 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                   valid ? "" : " - inputs incomplete, keeping the game's TAA");
     SetInfo(text);
   }
-  if (valid && scene_ok && g_fg.attached())
+  if (valid && scene_ok && g_fg.attached()) {
     TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height);
-  if (!g_config.enabled || !valid || !scene_ok || !g_nvidia_ready) return false;
+    if (g_config.dred) CheckDeviceRemoved();
+  }
+  if (!g_config.enabled || !valid || !scene_ok || !g_nvidia_ready) return finish(false);
 
   std::lock_guard lock(g_dlss_mutex);
-  if (!g_dlss.available()) return false;
+  if (!g_dlss.available()) return finish(false);
   if (g_config.render_scale < 1.0f && g_upscale_at_composite)
-    return PassThroughTaa(cmd_list, data, color, target, motion, scene, width, height, in_width, in_height);
+    return finish(PassThroughTaa(cmd_list, data, color, target, motion, scene, width, height, in_width, in_height));
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
-  if (!EnsureOutput(dev, width, height, td.texture.format)) return false;
+  if (!EnsureOutput(dev, width, height, td.texture.format)) return finish(false);
   const bool game_exposure = g_config.game_exposure && EnsureExposure(dev);
   const uint32_t create_w = FeatureRenderSize(width, in_width, g_config.render_scale);
   const uint32_t create_h = FeatureRenderSize(height, in_height, g_config.render_scale);
@@ -1938,13 +2137,14 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                                  g_dlss.feature_render_width() > in_width + kRenderSizeSlack ||
                                  g_dlss.feature_render_height() > in_height + kRenderSizeSlack)))) {
     g_recreate = true;  // the old feature may still be in flight; it is released at present once the GPU is idle
-    return false;
+    return finish(false);
   }
   if (!g_dlss.has_feature()) {
     const bool created =
         g_dlss.Create(native, width, height, create_w, create_h, g_config.render_scale,
                       want_rr ? g_rr_preset.load() : g_config.preset, true, !game_exposure, want_rr);
-    RestoreState(cmd_list, data);
+    if (taa_dirty) RestoreTaaState(cmd_list, data);
+    else RestoreState(cmd_list, data);
     if (!created) {
       g_config.enabled = false;
       Log(reshade::log::level::error, g_dlss.status() + "; DLSS disabled.");
@@ -1961,9 +2161,9 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   // after a loading screen.
   if (!g_dlss.accepts(in_width, in_height)) {
     g_scale_requested = g_frame.load();
-    return false;
+    return finish(false);
   }
-  if (game_exposure) UploadExposure(cmd_list, scene.exposure);
+  if (game_exposure && !g_dlss.feature_rr()) UploadExposure(cmd_list, scene.exposure);
   const bool masked = g_config.vegetation_mask > 0.0f &&
                       BuildMask(cmd_list, BoundResource(cmd_list, shader_stage::pixel, 5) /* g_StencilTex */, width,
                                 height);
@@ -2013,8 +2213,9 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   erdlss::Marker(native, L"ERDLSS DLSS");
   const bool ok = g_dlss.Evaluate(native, in);
   if (masked) cmd_list->barrier(g_mask, resource_usage::shader_resource, resource_usage::unordered_access);
-  RestoreState(cmd_list, data);
   if (!ok) {
+    if (taa_dirty) RestoreTaaState(cmd_list, data);
+    else RestoreState(cmd_list, data);
     g_reset = true;
     g_recreate = true;
     if (++g_failures == 1) Log(reshade::log::level::error, g_dlss.status());
@@ -2022,18 +2223,18 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   }
   rr_evaluation.Complete(g_dlss.feature_rr());
 
-  cmd_list->barrier(g_output, resource_usage::unordered_access, resource_usage::copy_source);
-  cmd_list->barrier(target, resource_usage::render_target, resource_usage::copy_dest);
-  cmd_list->copy_resource(g_output, target);
-  cmd_list->barrier(target, resource_usage::copy_dest, resource_usage::render_target);
-  cmd_list->barrier(g_output, resource_usage::copy_source, resource_usage::unordered_access);
+  CopyResourceBatched(cmd_list, g_output, resource_usage::unordered_access, target, resource_usage::render_target);
   data.dlss_applied = true;
   // Upscaled: the passes after the TAA have to follow to full size (before the engine applies the scale, the frame is
   // already full size). The render scale is only held while DLSS keeps upscaling.
+  bool stretched_state = false;
   if (g_config.render_scale < 1.0f) {
     g_last_upscale = g_frame.load();
     if (in_width < width || in_height < height) {
-      if (g_stretch_inputs) StretchPostInputs(cmd_list, data, width, height, in_width, in_height);
+      if (g_stretch_inputs) {
+        StretchPostInputs(cmd_list, data, width, height, in_width, in_height);
+        stretched_state = true;
+      }
       data.post_fix = g_post_fix;
       data.post_scale[0] = static_cast<float>(in_width) / static_cast<float>(width);
       data.post_scale[1] = static_cast<float>(in_height) / static_cast<float>(height);
@@ -2044,6 +2245,10 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
       g_last_out_width = width;
       g_last_out_height = height;
     }
+  }
+  if (!stretched_state) {
+    if (taa_dirty) RestoreTaaState(cmd_list, data);
+    else RestoreState(cmd_list, data);
   }
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
@@ -2128,11 +2333,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
     if (++g_failures == 1) Log(reshade::log::level::error, g_dlss.status());
     return;
   }
-  cmd_list->barrier(g_output, resource_usage::unordered_access, resource_usage::copy_source);
-  cmd_list->barrier(scene, scene_usage, resource_usage::copy_dest);
-  cmd_list->copy_resource(g_output, scene);
-  cmd_list->barrier(scene, resource_usage::copy_dest, scene_usage);
-  cmd_list->barrier(g_output, resource_usage::copy_source, resource_usage::unordered_access);
+  CopyResourceBatched(cmd_list, g_output, resource_usage::unordered_access, scene, scene_usage);
   g_last_upscale = g_frame.load();
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
@@ -2152,13 +2353,16 @@ void OnBarrier(command_list*, uint32_t count, const resource* resources, const r
                const resource_usage* new_states) {
   if (!g_track_resource_states.load(std::memory_order_relaxed)) return;
   for (uint32_t i = 0; i < count; ++i) {
-    if (resources[i].handle == 0) continue;
-    for (Watched& w : g_watched)
-      if (w.res.load(std::memory_order_relaxed) == resources[i].handle) {
-        std::lock_guard lock(g_resource_cache_mutex);
-        if (w.res.load(std::memory_order_relaxed) == resources[i].handle)
+    const uint64_t handle = resources[i].handle;
+    if (handle == 0) continue;
+    for (Watched& w : g_watched) {
+      if (w.res.load(std::memory_order_relaxed) == handle) {
+        std::lock_guard lock(g_watched_mutex);
+        if (w.res.load(std::memory_order_relaxed) == handle)
           w.usage.store(static_cast<uint32_t>(new_states[i]), std::memory_order_relaxed);
+        break;
       }
+    }
   }
 }
 
@@ -2199,11 +2403,7 @@ bool SkipSharpen(command_list* cmd_list) {
   if (sd.texture.width != td.texture.width || sd.texture.height != td.texture.height ||
       sd.texture.format != td.texture.format)
     return false;
-  cmd_list->barrier(source, resource_usage::shader_resource, resource_usage::copy_source);
-  cmd_list->barrier(target, resource_usage::render_target, resource_usage::copy_dest);
-  cmd_list->copy_resource(source, target);
-  cmd_list->barrier(target, resource_usage::copy_dest, resource_usage::render_target);
-  cmd_list->barrier(source, resource_usage::copy_source, resource_usage::shader_resource);
+  CopyResourceBatched(cmd_list, source, resource_usage::shader_resource, target, resource_usage::render_target);
   return true;
 }
 
@@ -2292,7 +2492,7 @@ void StartFrameGeneration(ID3D12Device* device) {
         text);
   };
   if (!g_fg.Init(device, g_addon_dir.wstring(), log_dir.wstring(), reshade::internal::get_reshade_module_handle(),
-                 log)) {
+                 log, &g_shared_srv_ring)) {
     Log(reshade::log::level::warning, "Frame generation unavailable: " + g_fg.status());
     return;
   }
@@ -2304,7 +2504,8 @@ void OnInitDevice(device* dev) {
   if (dev->get_api() != device_api::d3d12 || g_device != nullptr) return;
   g_device = dev;
   auto* const native = reinterpret_cast<ID3D12Device*>(dev->get_native());
-  if (!erdlss::rt_pipeline::InstallHook(native))
+  g_shared_srv_ring.Init(native);
+  if (g_rt_shadow_raygen.load(std::memory_order_relaxed) > 0 && !erdlss::rt_pipeline::InstallHook(native))
     Log(reshade::log::level::warning, "Could not hook CreateStateObject; the shadow ray generation shaders are off.");
   StartFrameGeneration(native);
   g_nvidia_start_ms = GetTickCount64();
@@ -2337,6 +2538,7 @@ void OnDestroyDevice(device* dev) {
   RetireOutput();
   for (const Retired& r : g_retired) dev->destroy_resource(r.res);
   g_retired.clear();
+  g_has_retired.store(false, std::memory_order_relaxed);
   {
     std::lock_guard dump_lock(g_dump_mutex);
     for (const Readback& r : g_dumps) dev->destroy_resource(r.buffer);
@@ -2371,6 +2573,11 @@ void OnDestroyDevice(device* dev) {
     g_pre.Shutdown();
   }
   g_object_blur.Shutdown();
+  g_rr_guides.Shutdown();
+  g_stretch.Shutdown();
+  g_ao_upscale.Shutdown();
+  g_profiler.Shutdown();
+  g_predicates.Shutdown();
   {
     std::lock_guard ssr_lock(g_ssr_mutex);
     g_ssr_chain = false;
@@ -2380,6 +2587,7 @@ void OnDestroyDevice(device* dev) {
   g_tree_dump.Shutdown();
   if (nvidia) g_dlss.Shutdown();
   g_fg.Shutdown();  // after DLSS: Streamline's shutdown ends NGX
+  g_shared_srv_ring.Shutdown();
   g_device = nullptr;
 }
 
@@ -2403,7 +2611,7 @@ void OnInitCommandList(command_list* cmd_list) { cmd_list->create_private_data<C
 void OnDestroyCommandList(command_list* cmd_list) { cmd_list->destroy_private_data<CmdData>(); }
 
 void OnResetCommandList(command_list* cmd_list) {
-  if (auto* data = cmd_list->get_private_data<CmdData>()) *data = CmdData();
+  if (auto* data = cmd_list->get_private_data<CmdData>()) data->Reset();
   if (g_profiler.armed()) g_profiler.ListStart(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()));
 }
 
@@ -2540,10 +2748,12 @@ bool IsTreeMaterial(const std::string& name) {
 }
 
 // Whether a remembered pipeline gets stream-output copies once that path runs: all animated vegetation with the
-// stream-output path for everything (wind mode 0), else SpeedTree; characters while NPC motion is on.
+// stream-output path for everything (wind mode 0), SpeedTree only when WindTrees is enabled, and characters when NPC
+// motion is enabled.
 bool WantsStreamCopies(const std::string& name) {
   if (IsSkinMaterial(name)) return g_config.npc_motion;
-  return g_config.wind_mode == 0 || IsTreeMaterial(name);
+  if (!g_config.wind_motion) return false;
+  return g_config.wind_mode == 0 || (g_config.wind_trees && IsTreeMaterial(name));
 }
 
 void SetWindError(const std::string& error) {
@@ -2727,6 +2937,8 @@ void AddPortPipeline(uint64_t pipeline, WindSource& source) {
   if (!g_wind_port.AddPipeline(pipeline, source.name, variant,
                                reinterpret_cast<ID3D12RootSignature*>(source.layout.handle), desc))
     SetWindError(g_wind_port.status());
+  else
+    SetPipelineFlag(pipeline, kPipePort);
   if (!IsPrepass(source, variant)) return;
   auto* const descriptors = g_device != nullptr ? g_device->get_private_data<erdlss::Descriptors>() : nullptr;
   std::vector<erdlss::RootParam> layout;
@@ -2736,6 +2948,8 @@ void AddPortPipeline(uint64_t pipeline, WindSource& source) {
   }
   if (!g_wind_port.AddReplacement(pipeline, source.name, variant, source.layout.handle, layout, desc))
     SetWindError(g_wind_port.status());
+  else
+    SetPipelineFlag(pipeline, kPipeReplaceable);
 }
 
 // A pipeline of the forward pass that writes no depth: a shading pass over its prepass, or an effect mesh drawn
@@ -2765,8 +2979,11 @@ void AddWindPipeline(uint64_t pipeline, WindSource& source) {
   // A forward prepass is the visible surface where its depth is the scene's, as in the G-buffer, and keeps the game's
   // draw: vertex-only copies.
   if (IsForwardSkinMaterial(source.name)) desc.PS = {};
-  if (!g_wind.AddPipeline(pipeline, source.name, source.layout.handle, layout, desc, IsSkinMaterial(source.name)))
+  const bool skin = IsSkinMaterial(source.name);
+  if (!g_wind.AddPipeline(pipeline, source.name, source.layout.handle, layout, desc, skin))
     SetWindError(g_wind.status());
+  else
+    SetPipelineFlag(pipeline, skin ? static_cast<uint16_t>(kPipeWind | kPipeSkin) : kPipeWind);
 }
 
 void RememberWindPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
@@ -2859,15 +3076,18 @@ void RememberWindPipeline(device* dev, pipeline_layout layout, uint32_t count, c
 void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
                     pipeline p) {
   bool material = false;
+  uint16_t extra_flags = kPipeNone;
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::vertex_shader) continue;
     const auto* vs = static_cast<const shader_desc*>(subobjects[i].data);
     std::string name = MaterialName(vs);
     if (name.empty()) break;
     material = true;
+    const bool is_tree = IsTreeMaterial(name);
+    const uint32_t name_hash = static_cast<uint32_t>(std::hash<std::string>()(name));
     if (IsWindMaterial(name) || IsSkinMaterial(name)) RememberWindPipeline(dev, layout, count, subobjects, p, vs, name);
     std::unique_lock lock(g_material_mutex);
-    g_material_vs[p.handle] = {std::move(name), layout, Contains(vs, "FC_GlobalTime"), Contains(vs, "g_forceParam")};
+    g_material_vs[p.handle] = {std::move(name), layout, false, false, is_tree, name_hash};
     break;
   }
   if (!material) {
@@ -2883,15 +3103,28 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
       if (end == std::string_view::npos) break;
       const size_t start = code.find_last_of("\\/", end);
       if (start == std::string_view::npos) break;
+      const std::string_view shader_name = code.substr(start + 1, end - start - 1);
+      if (compute) {
+        if (shader_name.find("_Animation") != std::string_view::npos) {
+          extra_flags |= kPipeAnim;
+          if (shader_name.find("_Skin") != std::string_view::npos) extra_flags |= kPipeAnimSkin;
+        } else if (shader_name.rfind("GXRtPost_", 0) == 0) {
+          extra_flags |= kPipeRtPost;
+          if (shader_name == "GXRtPost_DenoiseATrousFilter") extra_flags |= kPipeRtAtrous;
+          else if (shader_name == "GXRtPost_VarianceGuidedShadow") extra_flags |= kPipeRtVarShadow;
+        }
+      }
       std::unique_lock lock(g_name_mutex);
-      g_pipeline_names[p.handle] = std::string(code.substr(start + 1, end - start - 1));
+      g_pipeline_names[p.handle] = std::string(shader_name);
       break;
     }
   }
   const Pass pass = Classify(count, subobjects);
-  if (pass == Pass::kOther) return;
+  if (pass == Pass::kOther && extra_flags == kPipeNone) return;
   std::unique_lock lock(g_pipeline_mutex);
-  g_pipelines[p.handle] = pass;
+  PipelineMeta& meta = g_pipelines[p.handle];
+  meta.pass = pass;
+  meta.flags |= extra_flags;
 }
 
 void OnDestroyPipeline(device*, pipeline p) {
@@ -2914,11 +3147,16 @@ void OnDestroyPipeline(device*, pipeline p) {
     std::unique_lock lock(g_stencil_writers_mutex);
     g_stencil_writers.erase(p.handle);
   }
+  {
+    std::unique_lock lock(g_particle_slots_mutex);
+    g_particle_slots.erase(p.handle);
+  }
   std::unique_lock lock(g_pipeline_mutex);
   g_pipelines.erase(p.handle);
 }
 
 void OnBindIndexBuffer(command_list* cmd_list, resource buffer, uint64_t offset, uint32_t) {
+  if (!g_config.npc_motion) return;
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return;
   data->index_va =
@@ -2927,12 +3165,18 @@ void OnBindIndexBuffer(command_list* cmd_list, resource buffer, uint64_t offset,
 
 void OnBindPipeline(command_list* cmd_list, pipeline_stage, pipeline p) {
   auto* const data = cmd_list->get_private_data<CmdData>();
-  if (data == nullptr) return;
+  if (data == nullptr || data->current == p) return;
   data->current = p;
   std::shared_lock lock(g_pipeline_mutex);
   const auto it = g_pipelines.find(p.handle);
-  data->pass = it == g_pipelines.end() ? Pass::kOther : it->second;
-  if (data->pass == Pass::kBlendUi) data->has_ui = true;
+  if (it == g_pipelines.end()) {
+    data->pass = Pass::kOther;
+    data->pipe_flags = kPipeNone;
+  } else {
+    data->pass = it->second.pass;
+    data->pipe_flags = it->second.flags;
+    if (data->pass == Pass::kBlendUi) data->has_ui = true;
+  }
 }
 
 // Logs the scene's render size whenever it changes (dynamic resolution experiments).
@@ -3168,7 +3412,7 @@ D3D12_GPU_VIRTUAL_ADDRESS FindWind(device* dev, pipeline_layout layout, const st
 // cbPerFrame with the previous frame's copies (patched once per command list and pair of buffers).
 struct StreamDraw {
   pipeline_layout layout = {0};
-  std::vector<descriptor_table> tables;
+  const std::vector<descriptor_table>* tables = nullptr;
   ID3D12RootSignature* stream_rs = nullptr;
   D3D12_GPU_VIRTUAL_ADDRESS scene = 0, frame = 0, prev_scene = 0, prev_frame = 0;
   bool forward = false;  // a draw of the forward pass
@@ -3196,7 +3440,7 @@ bool PrepareStreamDraw(command_list* cmd_list, CmdData& data, const char* what, 
   out->stream_rs = g_wind.root_signature(data.current.handle);
   if (out->stream_rs == nullptr) return false;
   out->layout = it->second.first;
-  out->tables = it->second.second;
+  out->tables = &it->second.second;
 
   // cbSceneParam (b8) and cbPerFrame (b9) of this draw.
   D3D12_GPU_VIRTUAL_ADDRESS va[2];
@@ -3204,7 +3448,7 @@ bool PrepareStreamDraw(command_list* cmd_list, CmdData& data, const char* what, 
     descriptor_heap heap = {0};
     uint32_t offset = 0;
     buffer_range range = {};
-    if (!descriptors->Find(dev, out->layout, out->tables, shader_stage::vertex, RegisterKind::kConstantBuffer, 8 + i,
+    if (!descriptors->Find(dev, out->layout, *out->tables, shader_stage::vertex, RegisterKind::kConstantBuffer, 8 + i,
                            0, &heap, &offset) ||
         (range = descriptors->Buffer(heap, offset)).buffer == 0 || range.size < (i == 0 ? 2016u : 448u)) {
       std::lock_guard lock(g_wind_mutex);
@@ -3235,11 +3479,20 @@ bool RecordStreamDraw(command_list* cmd_list, CmdData& data, const StreamDraw& d
                       uint32_t first_index, int32_t vertex_offset, uint32_t first_instance) {
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   // The copies' root signature has the game's parameters at the same indices (b8/b9/b13, for characters b5, come as
-  // root CBVs on top).
+  // root CBVs on top). Snapshot tables into a small stack buffer because bind_descriptor_tables updates ReShade's
+  // root signature state and translates opaque D3D12 handles.
+  descriptor_table inline_tables[16];
+  std::vector<descriptor_table> overflow_tables;
+  const descriptor_table* tables = inline_tables;
+  const size_t table_count = draw.tables->size();
+  if (table_count <= 16) {
+    std::memcpy(inline_tables, draw.tables->data(), table_count * sizeof(descriptor_table));
+  } else {
+    overflow_tables = *draw.tables;
+    tables = overflow_tables.data();
+  }
   const pipeline_layout stream_layout = {reinterpret_cast<uint64_t>(draw.stream_rs)};
-  for (uint32_t i = 0; i < draw.tables.size(); ++i)
-    if (draw.tables[i] != 0)
-      cmd_list->bind_descriptor_tables(shader_stage::all_graphics, stream_layout, i, 1, &draw.tables[i]);
+  BindDescriptorTablesBatched(cmd_list, shader_stage::all_graphics, stream_layout, tables, table_count);
   if (!data.wind_streams_bound) {
     g_wind.BindStreams(native);
     data.wind_streams_bound = true;
@@ -3248,9 +3501,7 @@ bool RecordStreamDraw(command_list* cmd_list, CmdData& data, const StreamDraw& d
                                              draw.prev_frame, wind, prev_wind, index_count, instance_count,
                                              first_index, vertex_offset, first_instance, bones, prev_bones);
   // Changing the root signature dropped every root argument; put the game's back, then its pipeline.
-  for (uint32_t i = 0; i < draw.tables.size(); ++i)
-    if (draw.tables[i] != 0)
-      cmd_list->bind_descriptor_tables(shader_stage::all_graphics, draw.layout, i, 1, &draw.tables[i]);
+  BindDescriptorTablesBatched(cmd_list, shader_stage::all_graphics, draw.layout, tables, table_count);
   cmd_list->bind_pipeline(pipeline_stage::all, data.current);
   return replaced;
 }
@@ -3265,21 +3516,24 @@ bool StreamWindDraw(command_list* cmd_list, CmdData& data, uint32_t index_count,
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
 
   // SpeedTree: a copy of the draw's wind with every tree's wind from the previous frame, for the previous pose.
-  std::string name;
+  bool is_tree = false;
+  uint32_t name_hash = 0;
   {
     std::shared_lock lock(g_material_mutex);
     const auto material = g_material_vs.find(data.current.handle);
-    if (material != g_material_vs.end()) name = material->second.name;
+    if (material != g_material_vs.end()) {
+      is_tree = material->second.is_tree;
+      name_hash = material->second.name_hash;
+    }
   }
   D3D12_GPU_VIRTUAL_ADDRESS wind = 0, prev_wind = 0;
   TreeInputs tree;
-  if (IsTreeMaterial(name) && FindTreeInputs(dev, draw.layout, draw.tables, &tree)) {
+  if (is_tree && FindTreeInputs(dev, draw.layout, *draw.tables, &tree)) {
     wind = tree.wind;
     prev_wind = tree.wind;  // without a patch: no wind motion, but the camera's
     erdlss::WindMotion::TreeJob job;
     if (g_wind.PrepareTreeJob(tree.wind, tree.wind_size, tree.instances, tree.instances_size, tree.idx_param,
-                              tree.index_buffer, tree.index_size, instance_count,
-                              static_cast<uint32_t>(std::hash<std::string>()(name)), &job)) {
+                              tree.index_buffer, tree.index_size, instance_count, name_hash, &job)) {
       prev_wind = job.copy;
       if (data.tree_batch < 0) {
         const int mode = g_tree_mode.load();
@@ -3302,7 +3556,7 @@ bool StreamWindDraw(command_list* cmd_list, CmdData& data, uint32_t index_count,
     }
   } else {
     // Other shaders may still read b13, which the copies take out of the table.
-    wind = FindWind(dev, draw.layout, draw.tables);
+    wind = FindWind(dev, draw.layout, *draw.tables);
   }
   return RecordStreamDraw(cmd_list, data, draw, wind, prev_wind, 0, 0, index_count, instance_count, first_index,
                           vertex_offset, first_instance);
@@ -3385,7 +3639,7 @@ bool StreamSkinDraw(command_list* cmd_list, CmdData& data, uint32_t index_count,
   }
   device* const dev = cmd_list->get_device();
   SkinInputs skin;
-  if (!FindSkinInputs(dev, draw.layout, draw.tables, &skin)) {
+  if (!FindSkinInputs(dev, draw.layout, *draw.tables, &skin)) {
     ++g_npc_counts.inputs;
     return false;
   }
@@ -3408,7 +3662,7 @@ bool StreamSkinDraw(command_list* cmd_list, CmdData& data, uint32_t index_count,
   ++g_npc_counts.streamed;
   if (not_player) ++g_npc_counts.not_player;
   if (draw.forward) ++g_npc_counts.forward;
-  const bool replaced = RecordStreamDraw(cmd_list, data, draw, FindWind(dev, draw.layout, draw.tables), 0, skin.bones,
+  const bool replaced = RecordStreamDraw(cmd_list, data, draw, FindWind(dev, draw.layout, *draw.tables), 0, skin.bones,
                                          prev_bones, index_count, instance_count, first_index, vertex_offset,
                                          first_instance);
   if (replaced) ++g_npc_counts.replaced;
@@ -3483,7 +3737,7 @@ bool ReplaceWindDraw(command_list* cmd_list, const CmdData& data, uint32_t index
   ID3D12RootSignature* const root = g_wind_port.replacement_root(data.current.handle);
   if (root == nullptr) return false;
   const pipeline_layout layout = it->second.first;
-  const std::vector<descriptor_table> tables = it->second.second;
+  const std::vector<descriptor_table>& tables = it->second.second;
 
   // The vertex stage's cbPerFrame (b9) and g_forceParam (t26), which the replacement gets as root descriptors.
   descriptor_heap heap = {0};
@@ -3517,17 +3771,24 @@ bool ReplaceWindDraw(command_list* cmd_list, const CmdData& data, uint32_t index
       reinterpret_cast<ID3D12Resource*>(forces_buffer.handle)->GetGPUVirtualAddress() + forces_view.buffer.offset;
 
   // The replacement's root signature has the game's parameters at the same indices.
+  descriptor_table inline_tables[16];
+  std::vector<descriptor_table> overflow_tables;
+  const descriptor_table* table_ptr = inline_tables;
+  const size_t table_count = tables.size();
+  if (table_count <= 16) {
+    std::memcpy(inline_tables, tables.data(), table_count * sizeof(descriptor_table));
+  } else {
+    overflow_tables = tables;
+    table_ptr = overflow_tables.data();
+  }
+  auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   const pipeline_layout replacement_layout = {reinterpret_cast<uint64_t>(root)};
-  for (uint32_t i = 0; i < tables.size(); ++i)
-    if (tables[i] != 0)
-      cmd_list->bind_descriptor_tables(shader_stage::all_graphics, replacement_layout, i, 1, &tables[i]);
+  BindDescriptorTablesBatched(cmd_list, shader_stage::all_graphics, replacement_layout, table_ptr, table_count);
   const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {static_cast<SIZE_T>(state->depth_stencil.handle)};
-  const bool drawn = g_wind_port.RecordReplacedDraw(
-      reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), data.current.handle, frame_va, forces_va,
-      dsv, index_count, instance_count, first_index, vertex_offset, first_instance);
+  const bool drawn = g_wind_port.RecordReplacedDraw(native, data.current.handle, frame_va, forces_va, dsv, index_count,
+                                                    instance_count, first_index, vertex_offset, first_instance);
   // Changing the root signature dropped every root argument; put the game's back, then its targets and pipeline.
-  for (uint32_t i = 0; i < tables.size(); ++i)
-    if (tables[i] != 0) cmd_list->bind_descriptor_tables(shader_stage::all_graphics, layout, i, 1, &tables[i]);
+  BindDescriptorTablesBatched(cmd_list, shader_stage::all_graphics, layout, table_ptr, table_count);
   cmd_list->bind_render_targets_and_depth_stencil(static_cast<uint32_t>(state->render_targets.size()),
                                                   state->render_targets.data(), state->depth_stencil);
   cmd_list->bind_pipeline(pipeline_stage::all, data.current);
@@ -3555,36 +3816,50 @@ void RestoreTaaState(command_list* cmd_list, const CmdData& data) {
   }
 }
 
-// Merges the ported pass's motion into the TAA's motion texture.
-void MergeWind(command_list* cmd_list, const CmdData& data) {
+// Merges the ported pass's motion into the TAA's motion texture. Returns true if GPU state was modified.
+bool MergeWind(command_list* cmd_list, const CmdData& data) {
   std::unique_lock resource_lock(g_resource_cache_mutex);
   device* const dev = cmd_list->get_device();
-  if (cmd_list->get_private_data<state_tracking>() == nullptr) return;
+  if (cmd_list->get_private_data<state_tracking>() == nullptr) return false;
   const resource motion = BoundResource(cmd_list, shader_stage::pixel, 3);  // g_MoveTex
   const resource depth = data.depth != 0 ? data.depth : resource{g_depth.load()};
-  if (motion == 0 || depth == 0 || dev->get_resource_desc(motion).texture.format != format::r16g16_float) return;
+  if (motion == 0 || depth == 0) return false;
+  const resource_desc md = dev->get_resource_desc(motion);
+  if (md.texture.format != format::r16g16_float) return false;
+  uint32_t width = md.texture.width, height = md.texture.height;
+  if (data.scene_valid && data.scene.width >= 1.0f && data.scene.height >= 1.0f) {
+    width = std::min(width, static_cast<uint32_t>(data.scene.width));
+    height = std::min(height, static_cast<uint32_t>(data.scene.height));
+  } else {
+    std::lock_guard lock(g_scene_mutex);
+    if (g_scene.width >= 1.0f && g_scene.height >= 1.0f) {
+      width = std::min(width, static_cast<uint32_t>(g_scene.width));
+      height = std::min(height, static_cast<uint32_t>(g_scene.height));
+    }
+  }
+  bool ran = false;
   if (!g_wind_port.Merge(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
                          reinterpret_cast<ID3D12Resource*>(motion.handle),
-                         reinterpret_cast<ID3D12Resource*>(depth.handle))) {
+                         reinterpret_cast<ID3D12Resource*>(depth.handle), width, height, &ran)) {
     resource_lock.unlock();
     std::lock_guard lock(g_wind_mutex);
     SetWindError("could not merge (depth format or size)");
-    return;
+    return false;
   }
-  RestoreTaaState(cmd_list, data);
+  return ran;
 }
 
-// Writes the streamed vegetation's motion into the TAA's motion texture, then puts the TAA draw's state back.
-void ResolveWind(command_list* cmd_list, const CmdData& data) {
+// Writes the streamed vegetation's motion into the TAA's motion texture. Returns true if GPU state was modified.
+bool ResolveWind(command_list* cmd_list, const CmdData& data) {
   std::unique_lock resource_lock(g_resource_cache_mutex);
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
-  if (state == nullptr) return;
+  if (state == nullptr) return false;
   const resource motion = BoundResource(cmd_list, shader_stage::pixel, 3);  // g_MoveTex
   const resource depth = data.depth != 0 ? data.depth : resource{g_depth.load()};
-  if (motion == 0 || depth == 0) return;
+  if (motion == 0 || depth == 0) return false;
   const resource_desc md = dev->get_resource_desc(motion);
-  if (md.texture.format != format::r16g16_float) return;
+  if (md.texture.format != format::r16g16_float) return false;
   SceneParams scene;
   if (data.scene_valid) {
     scene = data.scene;
@@ -3601,8 +3876,11 @@ void ResolveWind(command_list* cmd_list, const CmdData& data) {
     last_before = before;
     last_inline = inlined;
   }
-  g_wind.RecordFrameEnd(native);  // the tree wind table counts frames here, whether or not trees are drawn
-  if (g_skin.ready()) g_skin.RecordFrameEnd(native);  // so does the NPC table
+  bool dirty = g_wind.RecordFrameEnd(native);  // only runs when trees are active
+  if (g_skin.ready()) {
+    g_skin.RecordFrameEnd(native);
+    dirty = true;
+  }
   // Below full size the scene fills the top-left render-size part of the full-size motion and depth textures; the
   // streamed clip positions map onto that part, not the whole texture.
   uint32_t width = md.texture.width, height = md.texture.height;
@@ -3611,18 +3889,24 @@ void ResolveWind(command_list* cmd_list, const CmdData& data) {
     height = std::min(height, static_cast<uint32_t>(scene.height));
   }
   if ((g_config.wind_motion && (g_config.wind_mode == 0 || g_config.wind_trees)) || g_config.npc_motion) {
+    bool ran = false;
     if (g_wind.Resolve(native, reinterpret_cast<ID3D12Resource*>(motion.handle),
                        reinterpret_cast<ID3D12Resource*>(depth.handle), width, height, scene.velocity_scale,
-                       scene.velocity_bias)) {
-      ++g_wind_resolves;
+                       scene.velocity_bias, &ran)) {
+      if (ran) {
+        ++g_wind_resolves;
+        dirty = true;
+      }
     } else {
       resource_lock.unlock();
       std::lock_guard lock(g_wind_mutex);
       SetWindError("unexpected depth format at the TAA");
     }
   }
-  RestoreTaaState(cmd_list, data);  // also the compute state and pipeline the frame count replaced
+  return dirty;
 }
+
+std::atomic<bool> g_trees_pipelines_added{false};
 
 // Creates the wind resources on first use (they take video memory) and builds the stream-output pipelines.
 void StartWind(effect_runtime* runtime) {
@@ -3631,7 +3915,8 @@ void StartWind(effect_runtime* runtime) {
   if (g_config.wind_mode == 1) {
     const uint32_t width = g_render_width.load(), height = g_render_height.load();
     if (width == 0 || height == 0) return;  // the TAA size is not known yet; try again next frame
-    if (!g_wind_port.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), width, height)) {
+    if (!g_wind_port.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), width, height,
+                          &g_shared_srv_ring)) {
       Log(reshade::log::level::error, "Wind motion vectors unavailable: " + g_wind_port.status());
       g_wind_port.Shutdown();
       g_wind_failed = true;
@@ -3651,7 +3936,7 @@ void StartWind(effect_runtime* runtime) {
     return;
   }
   const uint32_t capacity = static_cast<uint32_t>(g_config.wind_capacity) * 1000000u;
-  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity)) {
+  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity, true, &g_shared_srv_ring)) {
     Log(reshade::log::level::error, "Wind motion vectors unavailable: " + g_wind.status());
     g_wind.Shutdown();
     g_wind_failed = true;
@@ -3663,6 +3948,7 @@ void StartWind(effect_runtime* runtime) {
   queue->wait_idle();
   for (auto& [pipeline, source] : g_wind_sources)
     if (WantsStreamCopies(source.name)) AddWindPipeline(pipeline, source);
+  g_trees_pipelines_added = true;
   g_wind.MarkReady();
   g_wind_ready = true;
   Log(reshade::log::level::info, "Wind motion vectors on: " + std::to_string(g_wind.pipeline_count()) + " of " +
@@ -3676,7 +3962,9 @@ void StartTrees(effect_runtime* runtime) {
   std::lock_guard lock(g_wind_mutex);
   if (g_device == nullptr) return;
   const uint32_t capacity = static_cast<uint32_t>(g_config.wind_tree_capacity) * 1000000u;
-  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity)) {
+  const bool want_trees = g_config.wind_motion && g_config.wind_trees;
+  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity, want_trees,
+                   &g_shared_srv_ring)) {
     Log(reshade::log::level::error, "Tree motion vectors unavailable: " + g_wind.status());
     g_wind.Shutdown();
     g_trees_failed = true;
@@ -3688,6 +3976,7 @@ void StartTrees(effect_runtime* runtime) {
   queue->wait_idle();
   for (auto& [pipeline, source] : g_wind_sources)
     if (WantsStreamCopies(source.name)) AddWindPipeline(pipeline, source);
+  if (want_trees) g_trees_pipelines_added = true;
   g_wind.MarkReady();
   g_wind_ready = true;
   Log(reshade::log::level::info, "Stream-output motion vectors on: " +
@@ -3824,11 +4113,19 @@ bool DualDraw(command_list* cmd_list, const CmdData& data, const DrawFix& fix, D
   if (state == nullptr || g_predicates.buffer == nullptr) return false;
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   const UINT64 slot = UINT64{data.pred_slot} * sizeof(uint64_t);
-  std::vector<D3D12_VIEWPORT> viewports;
-  for (const viewport& v : state->viewports) viewports.push_back({v.x, v.y, v.width, v.height, v.min_depth, v.max_depth});
-  std::vector<D3D12_RECT> scissors;
-  for (const rect& r : state->scissor_rects) scissors.push_back({r.left, r.top, r.right, r.bottom});
-  if (viewports.empty() || scissors.empty()) return false;
+  D3D12_VIEWPORT viewports[8];
+  const UINT vp_count = static_cast<UINT>((std::min<size_t>)(state->viewports.size(), 8));
+  for (UINT i = 0; i < vp_count; ++i) {
+    const viewport& v = state->viewports[i];
+    viewports[i] = {v.x, v.y, v.width, v.height, v.min_depth, v.max_depth};
+  }
+  D3D12_RECT scissors[8];
+  const UINT sc_count = static_cast<UINT>((std::min<size_t>)(state->scissor_rects.size(), 8));
+  for (UINT i = 0; i < sc_count; ++i) {
+    const rect& r = state->scissor_rects[i];
+    scissors[i] = {r.left, r.top, r.right, r.bottom};
+  }
+  if (vp_count == 0 || sc_count == 0) return false;
   // Predication skips the draws while the condition holds: EQUAL_ZERO skips them before the TAA (slot 0).
   native->SetPredication(g_predicates.buffer, slot, D3D12_PREDICATION_OP_EQUAL_ZERO);
   if (fix.viewport) {
@@ -3841,8 +4138,8 @@ bool DualDraw(command_list* cmd_list, const CmdData& data, const DrawFix& fix, D
   }
   draw(native);
   native->SetPredication(g_predicates.buffer, slot, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
-  native->RSSetViewports(static_cast<UINT>(viewports.size()), viewports.data());
-  native->RSSetScissorRects(static_cast<UINT>(scissors.size()), scissors.data());
+  native->RSSetViewports(vp_count, viewports);
+  native->RSSetScissorRects(sc_count, scissors);
   draw(native);
   native->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
   ++g_dual_draws;
@@ -3869,12 +4166,15 @@ void SignList(command_list* cmd_list, CmdData& data, bool draw) {
   }
   data.signature = data.current.handle ^ (target * 0x9E3779B97F4A7C15ull);
   data.first_target = target;
+  const bool need_post =
+      g_post_fix && g_config.enabled && g_config.render_scale < 1.0f && g_last_out_width.load(std::memory_order_relaxed) != 0;
+  if (!need_post && g_passlog_frame.load(std::memory_order_relaxed) == 0) return;
   const std::string first = PipelineName(data.current.handle);
   {
     std::lock_guard names_lock(g_kind_names_mutex);
     if (g_kind_names.size() < 4096) g_kind_names.try_emplace(data.signature, first);
   }
-  if (!g_post_fix || !g_config.enabled || g_config.render_scale >= 1.0f || g_last_out_width.load() == 0) return;
+  if (!need_post) return;
   // Particle lists start with an effect's pipeline (GXFfx*, *_VFX_*), before the TAA as well as after it.
   const bool particles = first.rfind("GXFfx", 0) == 0 || first.find("_VFX_") != std::string::npos;
   {
@@ -3906,6 +4206,7 @@ void NoteSurpriseLocked(const CmdData& data, bool after);
 // Command lists in GPU order: every list submitted after the one holding the TAA, until the UI composite, is
 // post-processing.
 void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
+  if (g_config.dred) CheckDeviceRemoved();
   if (g_fg.loaded())
     g_fg.OnSubmit();
   else
@@ -3930,45 +4231,51 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
   }
   if (g_config.render_scale >= 1.0f) return;
   if (data == nullptr || !data->signed_) return;
-  std::lock_guard lock(g_kinds_mutex);
-  // Counted only while the passes after the TAA are corrected: with DLSS off (F9) none are, on purpose.
-  if (!data->dual && data->post_fix != g_frame_taa_submitted && !data->has_taa && !data->has_ui && g_post_fix &&
-      g_config.enabled && g_last_out_width.load() != 0) {
-    ++(g_frame_taa_submitted ? g_unhandled_after : g_unhandled_before);
-    NoteSurpriseLocked(*data, g_frame_taa_submitted);
-  }
-  if (data->dual && g_predicates.mapped != nullptr) {
-    const bool after = g_frame_taa_submitted;
-    g_predicates.mapped[data->pred_slot] = after ? 1 : 0;
-    if (after) {
-      ++g_dual_after;
-      device* const dev = cmd_list->get_device();
-      for (const PendingEdit& e : data->edits) {
-        void* mapped = nullptr;
-        if (!dev->map_buffer_region(e.buffer, e.offset, e.count * 4, map_access::write_only, &mapped)) continue;
-        std::memcpy(mapped, e.values, e.count * 4);
-        dev->unmap_buffer_region(e.buffer);
+  bool apply_deferred_edits = false;
+  {
+    std::lock_guard lock(g_kinds_mutex);
+    // Counted only while the passes after the TAA are corrected: with DLSS off (F9) none are, on purpose.
+    if (!data->dual && data->post_fix != g_frame_taa_submitted && !data->has_taa && !data->has_ui && g_post_fix &&
+        g_config.enabled && g_last_out_width.load() != 0) {
+      ++(g_frame_taa_submitted ? g_unhandled_after : g_unhandled_before);
+      NoteSurpriseLocked(*data, g_frame_taa_submitted);
+    }
+    if (data->dual && g_predicates.mapped != nullptr) {
+      const bool after = g_frame_taa_submitted;
+      g_predicates.mapped[data->pred_slot] = after ? 1 : 0;
+      if (after) {
+        ++g_dual_after;
+        apply_deferred_edits = !data->edits.empty();
       }
     }
+    g_frame_lists.emplace_back(data->signature, g_frame_taa_submitted);
+    if (g_passlog_frame.load() != 0 && g_passlog_frame.load() == g_frame.load()) {
+      const int state = KindState(data->signature);
+      char text[160];
+      std::snprintf(text, sizeof(text), "submit list %04llx sig %04llx kind %d %s%s first target %04llx",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmd_list) & 0xFFFF),
+                    static_cast<unsigned long long>(data->signature & 0xFFFF), state,
+                    g_frame_taa_submitted ? "after the TAA" : "before the TAA", data->has_taa ? " (has the TAA)" : "",
+                    static_cast<unsigned long long>((data->first_target >> 4) & 0xFFFF));
+      std::lock_guard passlog_lock(g_passlog_mutex);
+      g_passlog.push_back(text);
+    }
+    if (data->has_taa) g_frame_taa_submitted = true;
+    // The UI composite ends the frame. The game submits some of the next frame's lists (scene particles among them)
+    // before it presents, so ending the frame at present counted those as post-processing.
+    if (data->has_ui) {
+      LearnListKindsLocked();
+      g_frame_closed_by_ui = true;
+    }
   }
-  g_frame_lists.emplace_back(data->signature, g_frame_taa_submitted);
-  if (g_passlog_frame.load() != 0 && g_passlog_frame.load() == g_frame.load()) {
-    const int state = KindState(data->signature);
-    char text[160];
-    std::snprintf(text, sizeof(text), "submit list %04llx sig %04llx kind %d %s%s first target %04llx",
-                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmd_list) & 0xFFFF),
-                  static_cast<unsigned long long>(data->signature & 0xFFFF), state,
-                  g_frame_taa_submitted ? "after the TAA" : "before the TAA", data->has_taa ? " (has the TAA)" : "",
-                  static_cast<unsigned long long>((data->first_target >> 4) & 0xFFFF));
-    std::lock_guard passlog_lock(g_passlog_mutex);
-    g_passlog.push_back(text);
-  }
-  if (data->has_taa) g_frame_taa_submitted = true;
-  // The UI composite ends the frame. The game submits some of the next frame's lists (scene particles among them)
-  // before it presents, so ending the frame at present counted those as post-processing.
-  if (data->has_ui) {
-    LearnListKindsLocked();
-    g_frame_closed_by_ui = true;
+  if (apply_deferred_edits) {
+    device* const dev = cmd_list->get_device();
+    for (const PendingEdit& e : data->edits) {
+      void* mapped = nullptr;
+      if (!dev->map_buffer_region(e.buffer, e.offset, e.count * 4, map_access::write_only, &mapped)) continue;
+      std::memcpy(mapped, e.values, e.count * 4);
+      dev->unmap_buffer_region(e.buffer);
+    }
   }
 }
 
@@ -4206,7 +4513,7 @@ void StartSsrChain(command_list* cmd_list, CmdData& data) {
     const float depth_param[2] = {depth_scale, 1.0f / depth_bias};
     std::lock_guard lock(g_ssr_mutex);
     if (!g_water_ssr.ready() && !g_ssr_failed &&
-        !g_water_ssr.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
+        !g_water_ssr.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()), &g_shared_srv_ring)) {
       g_ssr_failed = true;
       Log(reshade::log::level::error, "Water reflections unavailable: " + g_water_ssr.status());
     }
@@ -4321,27 +4628,53 @@ bool SsrMipDraw(command_list* cmd_list, const CmdData& data, Draw draw) {
     // blurOffsetAndWeights[5] (byte 96: UV offset .xy, weight .z) in UV of the engine's mip. The add-on's mips are
     // larger: the same offsets in texels keep the blur as wide on the screen as at native, where the engine's mip is
     // the whole screen.
-    if (blur_pass) {
-      float size[2];
-      if (!ReadBoundConstants(cmd_list, shader_stage::pixel, 0, 0, size, sizeof(size)) || size[0] < 1 ||
-          size[1] < 1) {
-        SsrMiss("the blur constants were not readable");
-        return false;
+    if (blur_pass || from == Target::kBlur) {
+      buffer_range b0 = {};
+      int at = 0;
+      const uint64_t need_bytes = blur_pass ? 176u : 24u;
+      if (!BoundConstantRange(cmd_list, shader_stage::pixel, 0, &b0, at) || b0.size < need_bytes) {
+        if (blur_pass) {
+          SsrMiss("the blur constants were not readable");
+          return false;
+        }
+      } else {
+        void* mapped = nullptr;
+        if (!dev->map_buffer_region(b0.buffer, b0.offset, need_bytes, map_access::read_write, &mapped)) {
+          if (blur_pass) {
+            SsrMiss("the blur constants were not readable");
+            return false;
+          }
+        } else {
+          auto* const bytes = static_cast<uint8_t*>(mapped);
+          bool ok = true;
+          if (blur_pass) {
+            float size[2];
+            std::memcpy(size, bytes, sizeof(size));
+            if (size[0] < 1.0f || size[1] < 1.0f) {
+              ok = false;
+            } else {
+              const float sx = size[0] / static_cast<float>(g_water_ssr.MipWidth(mip));
+              const float sy = size[1] / static_cast<float>(g_water_ssr.MipHeight(mip));
+              float weights[20];
+              std::memcpy(weights, bytes + 96, sizeof(weights));
+              for (int i = 0; i < 5; ++i) weights[4 * i] *= sx, weights[4 * i + 1] *= sy;
+              std::memcpy(bytes + 96, weights, sizeof(weights));
+            }
+          }
+          if (ok && from == Target::kBlur) {
+            float level = 0.0f;
+            std::memcpy(&level, bytes + 20, sizeof(level));
+            level -= 1.0f;
+            std::memcpy(bytes + 20, &level, sizeof(level));
+          }
+          dev->unmap_buffer_region(b0.buffer);
+          if (!ok) {
+            SsrMiss("the blur constants were not readable");
+            return false;
+          }
+        }
       }
-      const float sx = size[0] / static_cast<float>(g_water_ssr.MipWidth(mip));
-      const float sy = size[1] / static_cast<float>(g_water_ssr.MipHeight(mip));
-      const auto scale = [sx, sy](float* v, int count) {
-        for (int i = 0; i < count; ++i) v[4 * i] *= sx, v[4 * i + 1] *= sy;
-        return true;
-      };
-      EditBoundConstants(cmd_list, shader_stage::pixel, 0, 96, 16, [&](float* v) { return scale(v, 4); });
-      EditBoundConstants(cmd_list, shader_stage::pixel, 0, 160, 4, [&](float* v) { return scale(v, 1); });
     }
-    if (from == Target::kBlur)  // the add-on's blur texture has no top mip: its levels are the engine's mips - 1
-      EditBoundConstants(cmd_list, shader_stage::pixel, 0, 20, 1, [](float* v) {
-        v[0] -= 1.0f;
-        return true;
-      });
     if (!RedirectShaderResource(cmd_list, shader_stage::pixel, 11, g_water_ssr.Srv(from)) ||
         !g_water_ssr.BeginChain(native, to, mip)) {
       SsrMiss("could not draw a reflection mip into the add-on's textures");
@@ -4363,10 +4696,13 @@ void SsrLitDraw(command_list* cmd_list, const CmdData& data) {
   std::lock_guard resource_lock(g_resource_cache_mutex);
   if (BoundResource(cmd_list, shader_stage::pixel, 44).handle != reflection) return;
   std::lock_guard lock(g_ssr_mutex);
-  if (g_water_ssr.sized() && RedirectShaderResource(cmd_list, shader_stage::pixel, 44,
-                                                    g_water_ssr.Srv(erdlss::WaterSsr::Target::kReflection))) {
-    ++g_ssr_lit;
-    if (data.dual) ++g_ssr_lit_dual;
+  if (g_water_ssr.sized()) {
+    g_water_ssr.FlushWater(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()));
+    if (RedirectShaderResource(cmd_list, shader_stage::pixel, 44,
+                               g_water_ssr.Srv(erdlss::WaterSsr::Target::kReflection))) {
+      ++g_ssr_lit;
+      if (data.dual) ++g_ssr_lit_dual;
+    }
   }
 }
 
@@ -4420,9 +4756,9 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
     return true;
   if (data->pass == Pass::kBlendUi) return false;
   if (g_tree_end.load() != 0) TreeDumpDraw(cmd_list, *data, instance_count);
-  if ((g_config.wind_motion || g_config.npc_motion) && g_wind_ready.load() &&
-      g_wind.IsWindPipeline(data->current.handle)) {
-    if (g_wind.IsSkinPipeline(data->current.handle)) {
+  if ((data->pipe_flags & kPipeWind) != 0 && (g_config.wind_motion || g_config.npc_motion) &&
+      g_wind_ready.load(std::memory_order_relaxed)) {
+    if ((data->pipe_flags & kPipeSkin) != 0) {
       if (g_config.npc_motion && g_skin.ready() &&
           StreamSkinDraw(cmd_list, *data, index_count, instance_count, first_index, vertex_offset, first_instance))
         return true;  // drawn by the stream-output copy of the game's pipeline, after the previous pose
@@ -4432,14 +4768,15 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
       return true;  // drawn by the stream-output copy of the game's pipeline
     }
   }
-  if (g_config.wind_motion && g_config.wind_prepass && g_port_ready.load() &&
-      g_wind_port.IsReplaceable(data->current.handle) &&
+  if ((data->pipe_flags & kPipeReplaceable) != 0 && g_config.wind_motion && g_config.wind_prepass &&
+      g_port_ready.load(std::memory_order_relaxed) &&
       ReplaceWindDraw(cmd_list, *data, index_count, instance_count, first_index, vertex_offset, first_instance))
     return true;  // the grass prepass, drawn here with a pixel shader that also writes its motion
-  if (g_config.wind_motion && g_port_ready.load() && g_wind_port.IsPortPipeline(data->current.handle) &&
+  if ((data->pipe_flags & kPipePort) != 0 && g_config.wind_motion && g_port_ready.load(std::memory_order_relaxed) &&
       PortWindDraw(cmd_list, *data, index_count, instance_count, first_index, vertex_offset, first_instance))
     return true;  // drawn here, followed by its motion
-  if (g_stats_remaining.load() > 0) CountMaterialDraw(cmd_list, *data, index_count, instance_count);
+  if (g_stats_remaining.load(std::memory_order_relaxed) > 0)
+    CountMaterialDraw(cmd_list, *data, index_count, instance_count);
   if (data->pass == Pass::kToneMap) {
     if (!g_config.chromatic_aberration) RemoveChromaticAberration(cmd_list);
     return false;
@@ -4447,7 +4784,9 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
   // The velocity pass (the player's parts): their G-buffer draws keep the game's motion.
   if (data->pass == Pass::kScene && g_config.npc_motion && data->index_va != 0)
     NoteVelocityPart(PartKey(data->index_va, first_index, index_count));
-  if (data->pass != Pass::kScene || data->scene_valid || data->scene_attempts >= 8) return false;
+  if (data->pass != Pass::kScene || data->scene_valid || data->scene_attempts >= 8 ||
+      (!g_config.enabled && !g_fg.loaded()))
+    return false;
   ++data->scene_attempts;
   SceneParams scene;
   if (!ReadSceneParams(cmd_list, &scene)) return false;
@@ -4553,7 +4892,7 @@ void MakeRrGuides(command_list* cmd_list, CmdData& data) {
   const resource_desc td = dev->get_resource_desc(dev->get_resource_from_view(state->render_targets[0]));
   if (td.texture.width != g_render_width.load() || td.texture.height != g_render_height.load()) return;
   if (!g_rr_guides.ready() && !g_rr_guides_failed &&
-      !g_rr_guides.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
+      !g_rr_guides.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()), &g_shared_srv_ring)) {
     g_rr_guides_failed = true;
     Log(reshade::log::level::error, "Ray Reconstruction guides unavailable: " + g_rr_guides.status());
   }
@@ -4563,22 +4902,24 @@ void MakeRrGuides(command_list* cmd_list, CmdData& data) {
   in.depth = reinterpret_cast<ID3D12Resource*>(BoundResource(cmd_list, shader_stage::pixel, 1).handle);
   in.gbuffer1 = reinterpret_cast<ID3D12Resource*>(BoundResource(cmd_list, shader_stage::pixel, 3).handle);
   in.gbuffer2 = reinterpret_cast<ID3D12Resource*>(BoundResource(cmd_list, shader_stage::pixel, 4).handle);
-  bool have_proj = false, have_camera = false;
-  EditBoundConstants(cmd_list, shader_stage::pixel, 0, 0, 16, [&](float* v) {
-    std::memcpy(in.inv_proj, v, sizeof(in.inv_proj));
-    have_proj = true;
-    return false;
-  });
-  EditBoundConstants(cmd_list, shader_stage::pixel, 0, 128, 12, [&](float* v) {
-    std::memcpy(in.camera, v, sizeof(in.camera));
-    have_camera = true;
-    return false;
-  });
+  bool have_constants = false;
+  buffer_range b0 = {};
+  int at = 0;
+  if (BoundConstantRange(cmd_list, shader_stage::pixel, 0, &b0, at) && b0.size >= 176) {
+    void* mapped = nullptr;
+    if (dev->map_buffer_region(b0.buffer, b0.offset, 176, map_access::read_only, &mapped)) {
+      const auto* const bytes = static_cast<const uint8_t*>(mapped);
+      std::memcpy(in.inv_proj, bytes, sizeof(in.inv_proj));
+      std::memcpy(in.camera, bytes + 128, sizeof(in.camera));
+      dev->unmap_buffer_region(b0.buffer);
+      have_constants = true;
+    }
+  }
   in.width = static_cast<uint32_t>(state->viewports[0].width);
   in.height = static_cast<uint32_t>(state->viewports[0].height);
-  if (!have_proj || !have_camera) return;
+  if (!have_constants) return;
   if (!g_rr_guides.Run(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), in, td.texture.width,
-                       td.texture.height))
+                       td.texture.height, g_frame.load(std::memory_order_relaxed)))
     return;
   g_guides_frame = g_frame.load();
   ++g_guides_runs;
@@ -4589,17 +4930,13 @@ void MakeRrGuides(command_list* cmd_list, CmdData& data) {
 // at t1 (x = AO, yzw = packed depth), cbSSAOParam at b0, cbSSAOParam2 at b2 and cbPostProcessCommon at b4.
 int RawMode();  // with the ray tracing switches further down
 
-erdlss::AoUpscale g_ao_upscale;
-bool g_ao_upscale_failed = false;
-std::atomic<uint64_t> g_ao_upscales{0};
-
 bool StochasticAoUpscale(command_list* cmd_list, CmdData& data) {
   auto* const state = cmd_list->get_private_data<state_tracking>();
   device* const dev = cmd_list->get_device();
   if (state == nullptr || state->viewports.empty() || state->render_targets.empty() || state->render_targets[0] == 0)
     return false;
   if (!g_ao_upscale.ready() && !g_ao_upscale_failed &&
-      !g_ao_upscale.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
+      !g_ao_upscale.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()), &g_shared_srv_ring)) {
     g_ao_upscale_failed = true;
     Log(reshade::log::level::error, "Stochastic AO upscale unavailable: " + g_ao_upscale.status());
   }
@@ -4656,7 +4993,7 @@ bool CameraMotionDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t in
   if (target == 0 || dev->get_resource_desc(target).texture.format != format::r16g16_float) return false;
   if (!g_object_blur.ready()) {
     if (g_object_blur_failed.load()) return false;
-    if (!g_object_blur.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
+    if (!g_object_blur.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()), &g_shared_srv_ring)) {
       g_object_blur_failed = true;
       Log(reshade::log::level::error, "Object motion blur unavailable: " + g_object_blur.status());
       return false;
@@ -4665,19 +5002,26 @@ bool CameraMotionDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t in
   }
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
-  g_object_blur.RecordCameraCopy(native, reinterpret_cast<ID3D12Resource*>(target.handle));
+  uint32_t copy_w = 0, copy_h = 0;
+  if (!state->viewports.empty() && state->viewports[0].width >= 1.0f && state->viewports[0].height >= 1.0f) {
+    copy_w = static_cast<uint32_t>(std::ceil(state->viewports[0].x + state->viewports[0].width));
+    copy_h = static_cast<uint32_t>(std::ceil(state->viewports[0].y + state->viewports[0].height));
+  }
+  g_object_blur.RecordCameraCopy(native, reinterpret_cast<ID3D12Resource*>(target.handle), copy_w, copy_h,
+                                 g_frame.load(std::memory_order_relaxed));
   return true;
 }
 
 // Object-only motion blur: at the TAA, the blur's motion texture (the motion prep's source) without the camera.
-void ObjectBlurTransform(command_list* cmd_list, const CmdData& data) {
+// Returns true if GPU state was modified.
+bool ObjectBlurTransform(command_list* cmd_list, const CmdData& data) {
   std::lock_guard resource_lock(g_resource_cache_mutex);
   device* const dev = cmd_list->get_device();
   const resource full = BoundResource(cmd_list, shader_stage::pixel, 3);  // g_MoveTex
   const uint64_t blur_motion = g_motion_src.load();
-  if (!g_object_blur.ready() || full == 0 || blur_motion == 0 || blur_motion == full.handle) return;
+  if (!g_object_blur.ready() || full == 0 || blur_motion == 0 || blur_motion == full.handle) return false;
   const resource_usage usage = WatchedUsage(blur_motion);
-  if (usage == resource_usage::undefined) return;
+  if (usage == resource_usage::undefined) return false;
   SceneParams scene;
   if (data.scene_valid) {
     scene = data.scene;
@@ -4691,10 +5035,181 @@ void ObjectBlurTransform(command_list* cmd_list, const CmdData& data) {
     width = std::min(width, static_cast<uint32_t>(scene.width));
     height = std::min(height, static_cast<uint32_t>(scene.height));
   }
-  if (g_object_blur.RecordTransform(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
-                                    reinterpret_cast<ID3D12Resource*>(full.handle),
-                                    reinterpret_cast<ID3D12Resource*>(blur_motion), ToD3D12(usage), width, height))
-    RestoreTaaState(cmd_list, data);
+  return g_object_blur.RecordTransform(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+                                       reinterpret_cast<ID3D12Resource*>(full.handle),
+                                       reinterpret_cast<ID3D12Resource*>(blur_motion), ToD3D12(usage), width, height);
+}
+
+struct ClonedUiTables {
+  bool ok = false;
+  ID3D12RootSignature* root_signature = nullptr;
+  ID3D12DescriptorHeap* srv_heap = nullptr;
+  ID3D12DescriptorHeap* sampler_heap = nullptr;
+  uint32_t table_count = 0;
+  D3D12_GPU_DESCRIPTOR_HANDLE tables[16] = {};
+  bool bound[16] = {};
+};
+
+// Clones GXSimple_BlendUI's CBV/SRV descriptor tables into g_shared_srv_ring with pixel t1 (UIScene) replaced by
+// `dummy_ui` (1x1 transparent {0, 0, 0, 1}), so the HUD-less composite draws directly without copying or clearing UI.
+bool CloneBlendUiTables(command_list* cmd_list, ID3D12Resource* dummy_ui, ClonedUiTables* out) {
+  if (!g_shared_srv_ring.ready() || dummy_ui == nullptr || out == nullptr) return false;
+  device* const dev = cmd_list->get_device();
+  auto* const state = cmd_list->get_private_data<state_tracking>();
+  auto* const descriptors = dev->get_private_data<erdlss::Descriptors>();
+  if (state == nullptr || descriptors == nullptr) return false;
+  const auto it = state->descriptor_tables.find(shader_stage::all_graphics);
+  if (it == state->descriptor_tables.end() || it->second.first == 0) return false;
+  const std::vector<erdlss::Descriptors::ParamInfo> params = descriptors->Params(it->second.first);
+  const size_t limit = std::min(params.size(), it->second.second.size());
+  if (limit == 0 || limit > 16) return false;
+  auto* const native_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
+  const UINT sampler_inc = native_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+
+  uint32_t table_sizes[16] = {};
+  bool is_srv_table[16] = {};
+  uint32_t total_descs = 0;
+  bool found_ui_slot = false;
+  for (size_t p = 0; p < limit; ++p) {
+    const descriptor_table dt = it->second.second[p];
+    if (dt == 0) continue;
+    if (params[p].type != pipeline_layout_param_type::descriptor_table &&
+        params[p].type != pipeline_layout_param_type::descriptor_table_with_flags)
+      continue;
+    if (params[p].ranges.empty()) continue;
+    if (params[p].ranges[0].type == descriptor_type::sampler ||
+        params[p].ranges[0].type == descriptor_type::sampler_with_resource_view) {
+      descriptor_heap heap = {0};
+      uint32_t sampler_offset = 0;
+      dev->get_descriptor_heap_offset(dt, 0, 0, &heap, &sampler_offset);
+      if (heap == 0) return false;
+      auto* const sh = reinterpret_cast<ID3D12DescriptorHeap*>(heap.handle);
+      if (out->sampler_heap == nullptr)
+        out->sampler_heap = sh;
+      else if (out->sampler_heap != sh)
+        return false;
+      out->tables[p].ptr = sh->GetGPUDescriptorHandleForHeapStart().ptr + static_cast<UINT64>(sampler_offset) * sampler_inc;
+      out->bound[p] = true;
+      continue;
+    }
+    uint32_t max_end = 0;
+    for (const descriptor_range& r : params[p].ranges) {
+      if (r.count == UINT32_MAX || r.count > 64) return false;
+      if (r.type != descriptor_type::constant_buffer && r.type != descriptor_type::shader_resource_view) return false;
+      max_end = std::max(max_end, r.binding + r.count);
+      if ((r.visibility & shader_stage::pixel) != 0 && r.type == descriptor_type::shader_resource_view &&
+          r.dx_register_space == 0 && r.dx_register_index <= 1 && r.dx_register_index + r.count > 1)
+        found_ui_slot = true;
+    }
+    if (max_end == 0 || total_descs + max_end > 128) return false;
+    table_sizes[p] = max_end;
+    is_srv_table[p] = true;
+    total_descs += max_end;
+  }
+  if (!found_ui_slot || total_descs == 0) return false;
+
+  const erdlss::SharedSrvRing::Allocation alloc = g_shared_srv_ring.Allocate(total_descs);
+  if (alloc.heap == nullptr) return false;
+  uint32_t cursor = 0;
+  for (size_t p = 0; p < limit; ++p) {
+    if (!is_srv_table[p]) continue;
+    descriptor_heap game_heap = {0};
+    uint32_t game_base = 0;
+    dev->get_descriptor_heap_offset(it->second.second[p], 0, 0, &game_heap, &game_base);
+    if (game_heap == 0) return false;
+    out->tables[p].ptr = alloc.gpu.ptr + static_cast<UINT64>(cursor) * alloc.increment;
+    out->bound[p] = true;
+    for (const descriptor_range& r : params[p].ranges) {
+      for (uint32_t k = 0; k < r.count; ++k) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst_cpu = {
+            alloc.cpu.ptr + static_cast<SIZE_T>(cursor + r.binding + k) * alloc.increment};
+        if ((r.visibility & shader_stage::pixel) != 0 && r.type == descriptor_type::shader_resource_view &&
+            r.dx_register_space == 0 && r.dx_register_index + k == 1) {
+          D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+          sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+          sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+          sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+          sv.Texture2D.MipLevels = 1;
+          native_dev->CreateShaderResourceView(dummy_ui, &sv, dst_cpu);
+          continue;
+        }
+        const uint32_t src_slot = game_base + r.binding + k;
+        if (r.type == descriptor_type::constant_buffer) {
+          const buffer_range br = descriptors->Buffer(game_heap, src_slot);
+          if (br.buffer != 0 && br.size > 0) {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = {};
+            cbv.BufferLocation =
+                reinterpret_cast<ID3D12Resource*>(br.buffer.handle)->GetGPUVirtualAddress() + br.offset;
+            cbv.SizeInBytes = static_cast<UINT>((br.size + 255u) & ~255u);
+            native_dev->CreateConstantBufferView(&cbv, dst_cpu);
+          } else {
+            native_dev->CreateConstantBufferView(nullptr, dst_cpu);
+          }
+        } else {
+          const resource_view rv = descriptors->View(game_heap, src_slot);
+          const resource res = rv != 0 ? dev->get_resource_from_view(rv) : resource{0};
+          D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+          sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+          if (res == 0) {
+            sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Texture2D.MipLevels = 1;
+            native_dev->CreateShaderResourceView(nullptr, &sv, dst_cpu);
+          } else {
+            const resource_view_desc vd = dev->get_resource_view_desc(rv);
+            if (vd.format == format::unknown) return false;
+            sv.Format = static_cast<DXGI_FORMAT>(vd.format);
+            switch (vd.type) {
+              case resource_view_type::texture_2d:
+                if (vd.texture.levels == 0) return false;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sv.Texture2D.MostDetailedMip = vd.texture.first_level;
+                sv.Texture2D.MipLevels = vd.texture.levels;
+                break;
+              case resource_view_type::texture_2d_array:
+                if (vd.texture.levels == 0 || vd.texture.layers == 0) return false;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                sv.Texture2DArray.MostDetailedMip = vd.texture.first_level;
+                sv.Texture2DArray.MipLevels = vd.texture.levels;
+                sv.Texture2DArray.FirstArraySlice = vd.texture.first_layer;
+                sv.Texture2DArray.ArraySize = vd.texture.layers;
+                break;
+              case resource_view_type::texture_3d:
+                if (vd.texture.levels == 0) return false;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                sv.Texture3D.MostDetailedMip = vd.texture.first_level;
+                sv.Texture3D.MipLevels = vd.texture.levels;
+                break;
+              case resource_view_type::texture_cube:
+                if (vd.texture.levels == 0) return false;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                sv.TextureCube.MostDetailedMip = vd.texture.first_level;
+                sv.TextureCube.MipLevels = vd.texture.levels;
+                break;
+              case resource_view_type::texture_1d:
+                if (vd.texture.levels == 0) return false;
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                sv.Texture1D.MostDetailedMip = vd.texture.first_level;
+                sv.Texture1D.MipLevels = vd.texture.levels;
+                break;
+              case resource_view_type::texture_2d_multisample:
+                sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+                break;
+              default:
+                return false;
+            }
+            native_dev->CreateShaderResourceView(reinterpret_cast<ID3D12Resource*>(res.handle), &sv, dst_cpu);
+          }
+        }
+      }
+    }
+    cursor += table_sizes[p];
+  }
+  out->root_signature = reinterpret_cast<ID3D12RootSignature*>(it->second.first.handle);
+  out->srv_heap = alloc.heap;
+  out->table_count = static_cast<uint32_t>(limit);
+  out->ok = true;
+  return true;
 }
 
 // DLSS Frame Generation's UI inputs at the game's final composite (GXSimple_BlendUI: the UI layer UIScene over the
@@ -4721,16 +5236,42 @@ void CaptureUi(command_list* cmd_list, const CmdData& data, uint32_t vertex_coun
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   auto* const ui_texture = reinterpret_cast<ID3D12Resource*>(ui.handle);
   const D3D12_RESOURCE_STATES ui_state = ToD3D12(usage);
+
+  // Try the zero-copy path first (clone GXSimple_BlendUI's tables with a 1x1 transparent dummy at t1); fall back to
+  // backing up and clearing UIScene if the composite layout has unexpected descriptors.
+  ID3D12Resource* const dummy_ui = g_fg.DummyUi();
+  if (dummy_ui == nullptr) return;
+  ClonedUiTables cloned;
+  const bool use_backup = !CloneBlendUiTables(cmd_list, dummy_ui, &cloned);
+
   D3D12_CPU_DESCRIPTOR_HANDLE hudless = {};
   if (!g_fg.BeginUi(native, ui_texture, ui_state, static_cast<DXGI_FORMAT>(view_format), td.texture.width,
-                    td.texture.height, &hudless))
+                    td.texture.height, &hudless, use_backup))
     return;
-  RestoreState(cmd_list, data);
   const D3D12_CPU_DESCRIPTOR_HANDLE dsv = {static_cast<SIZE_T>(state->depth_stencil.handle)};
-  native->OMSetRenderTargets(1, &hudless, FALSE, state->depth_stencil != 0 ? &dsv : nullptr);
-  native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
-  g_fg.EndUi(native, ui_texture, ui_state);
-  RestoreTargets(cmd_list);
+  if (!use_backup) {
+    if (cloned.sampler_heap != nullptr) {
+      ID3D12DescriptorHeap* heaps[2] = {cloned.srv_heap, cloned.sampler_heap};
+      native->SetDescriptorHeaps(2, heaps);
+    } else if (cloned.srv_heap != g_fg.ui_srv_heap()) {
+      native->SetDescriptorHeaps(1, &cloned.srv_heap);
+    }
+    if (cloned.root_signature != nullptr) native->SetGraphicsRootSignature(cloned.root_signature);
+    for (uint32_t p = 0; p < cloned.table_count; ++p)
+      if (cloned.bound[p]) native->SetGraphicsRootDescriptorTable(p, cloned.tables[p]);
+    if (data.current != 0) native->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(data.current.handle));
+    native->OMSetRenderTargets(1, &hudless, FALSE, state->depth_stencil != 0 ? &dsv : nullptr);
+    native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+    g_fg.EndUi(native, ui_texture, ui_state);
+    RestoreState(cmd_list, data);
+    RestoreTargets(cmd_list);
+  } else {
+    RestoreState(cmd_list, data);
+    native->OMSetRenderTargets(1, &hudless, FALSE, state->depth_stencil != 0 ? &dsv : nullptr);
+    native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+    g_fg.EndUi(native, ui_texture, ui_state);
+    RestoreTargets(cmd_list);
+  }
 }
 
 bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
@@ -4792,11 +5333,14 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
     if (g_passlog_frame.load() != 0) LogPass(cmd_list, *data);
     float screen[2] = {1, 1};
     ObserveTaaResolution(cmd_list, screen);
-    if ((g_config.wind_motion || g_config.npc_motion) && g_wind_ready.load()) ResolveWind(cmd_list, *data);
-    if (g_config.wind_motion && g_port_ready.load()) MergeWind(cmd_list, *data);
-    if (g_config.object_blur && BlurRunning()) ObjectBlurTransform(cmd_list, *data);  // before ReplaceTaa's stretch
+    bool taa_dirty = false;
+    if ((g_config.wind_motion || g_config.npc_motion) && g_wind_ready.load())
+      taa_dirty |= ResolveWind(cmd_list, *data);
+    if (g_config.wind_motion && g_port_ready.load()) taa_dirty |= MergeWind(cmd_list, *data);
+    if (g_config.object_blur && BlurRunning())
+      taa_dirty |= ObjectBlurTransform(cmd_list, *data);  // before ReplaceTaa's stretch
     if (g_dump_remaining.load() > 0) DumpTaaInputs(cmd_list);
-    return ReplaceTaa(cmd_list, *data, screen);
+    return ReplaceTaa(cmd_list, *data, screen, taa_dirty);
   }
   DrawFix fix;
   if (data->post_fix) CorrectPostPass(cmd_list, *data, false, &fix);
@@ -4856,16 +5400,16 @@ std::atomic<uint64_t> g_rt_edit_fail[7];  // where the denoiser edit stopped (Ed
 // transforms share the map's coordinates with SC_CameraPos) give each bottom-level structure's nearest distance.
 std::atomic<float> g_rt_near{20.0f}, g_rt_far{50.0f};
 std::shared_mutex g_blas_mutex;
-std::unordered_map<uint64_t, float> g_blas_distance;     // bottom-level GPU address -> nearest instance distance
+std::unordered_map<uint64_t, float> g_blas_distance;     // bottom-level GPU address -> nearest instance distance^2
 std::unordered_map<uint64_t, uint32_t> g_group_interval;  // (list kind, refit group) -> last interval
 std::atomic<uint64_t> g_rt_dist_hits{0}, g_rt_dist_misses{0};
 std::atomic<uint32_t> g_rt_buckets[3];  // structures near / middle / far at the last top-level build
 
 uint32_t RefitInterval(uint64_t blas_address) {
-  const uint32_t every = g_rt_refit_every.load();
-  const float near_m = g_rt_near.load(), far_m = g_rt_far.load();
+  const uint32_t every = g_rt_refit_every.load(std::memory_order_relaxed);
+  const float near_m = g_rt_near.load(std::memory_order_relaxed), far_m = g_rt_far.load(std::memory_order_relaxed);
   if (near_m <= 0.0f || blas_address == 0) return every;
-  float distance = 0;
+  float dist2 = 0;
   {
     std::shared_lock lock(g_blas_mutex);
     const auto it = g_blas_distance.find(blas_address);
@@ -4873,11 +5417,11 @@ uint32_t RefitInterval(uint64_t blas_address) {
       ++g_rt_dist_misses;
       return every;
     }
-    distance = it->second;
+    dist2 = it->second;
   }
   ++g_rt_dist_hits;
-  if (distance < near_m) return 1;
-  if (distance < far_m) return every;
+  if (dist2 < near_m * near_m) return 1;
+  if (dist2 < far_m * far_m) return every;
   return (std::min)(every * 2, 8u);
 }
 
@@ -4912,22 +5456,33 @@ void OnInitResource(device*, const resource_desc& desc, const subresource_data*,
   g_upload_buffers.push_back({native->GetGPUVirtualAddress(), desc.buffer.size, res});
 }
 
-void OnDestroyResource(device*, resource res) {
+void OnDestroyResource(device* dev, resource res) {
   {
     std::lock_guard lock(g_upload_mutex);
     std::erase_if(g_upload_buffers, [res](const UploadBuffer& b) { return b.buffer == res; });
   }
   if (res == 0) return;
+  {
+    std::lock_guard lock(g_stencil_views_mutex);
+    const auto it = g_stencil_views.find(res.handle);
+    if (it != g_stencil_views.end()) {
+      if (dev != nullptr) dev->destroy_resource_view(it->second);
+      g_stencil_views.erase(it);
+    }
+  }
   std::lock_guard lock(g_resource_cache_mutex);
   bool invalidated = false;
   for (auto* cached : {&g_depth, &g_depth_copy, &g_motion_src, &g_emissive, &g_half_depth, &g_taa_source}) {
     uint64_t expected = res.handle;
     invalidated |= cached->compare_exchange_strong(expected, 0);
   }
-  for (Watched& w : g_watched) {
-    if (w.res.load() == res.handle) {
-      w.res = 0;
-      w.usage = 0;
+  {
+    std::lock_guard watched_lock(g_watched_mutex);
+    for (Watched& w : g_watched) {
+      if (w.res.load(std::memory_order_relaxed) == res.handle) {
+        w.res.store(0, std::memory_order_relaxed);
+        w.usage.store(0, std::memory_order_relaxed);
+      }
     }
   }
   bool ssr = false;
@@ -4964,8 +5519,9 @@ bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size) {
 std::atomic<uint64_t> g_rt_instance_reads{0}, g_rt_instance_fails{0};
 
 void UpdateBlasDistances(device* dev, const acceleration_structure_build_input& in) {
-  if (in.type != acceleration_structure_build_input_type::instances || in.instances.array_of_pointers ||
-      in.instances.count == 0 || in.instances.count > 65536)
+  const float near_m = g_rt_near.load(std::memory_order_relaxed), far_m = g_rt_far.load(std::memory_order_relaxed);
+  if (near_m <= 0.0f || in.type != acceleration_structure_build_input_type::instances ||
+      in.instances.array_of_pointers || in.instances.count == 0 || in.instances.count > 65536)
     return;
   float camera[3];
   {
@@ -4982,14 +5538,18 @@ void UpdateBlasDistances(device* dev, const acceleration_structure_build_input& 
     ++g_rt_instance_fails;
     return;
   }
-  std::vector<uint8_t> copy(bytes);
+  static std::mutex scratch_mutex;
+  static std::vector<uint8_t> copy;
+  static std::unordered_map<uint64_t, float> next;
+  std::lock_guard scratch_lock(scratch_mutex);
+  copy.resize(bytes);
   std::memcpy(copy.data(), mapped, bytes);
   dev->unmap_buffer_region(buffer);
   ++g_rt_instance_reads;
-  std::unordered_map<uint64_t, float> next;
-  next.reserve(in.instances.count);
+  next.clear();
+  if (next.bucket_count() < in.instances.count) next.reserve(in.instances.count);
   uint32_t buckets[3] = {};
-  const float near_m = g_rt_near.load(), far_m = g_rt_far.load();
+  const float near2 = near_m * near_m, far2 = far_m * far_m;
   for (uint32_t i = 0; i < in.instances.count; ++i) {
     const uint8_t* d = copy.data() + size_t{i} * 64;
     float m[12];
@@ -4998,12 +5558,12 @@ void UpdateBlasDistances(device* dev, const acceleration_structure_build_input& 
     std::memcpy(&address, d + 56, sizeof(address));
     if (address == 0) continue;
     const float dx = m[3] - camera[0], dy = m[7] - camera[1], dz = m[11] - camera[2];
-    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    const auto [it, inserted] = next.try_emplace(address, distance);
-    if (!inserted) it->second = (std::min)(it->second, distance);
+    const float dist2 = dx * dx + dy * dy + dz * dz;
+    const auto [it, inserted] = next.try_emplace(address, dist2);
+    if (!inserted && dist2 < it->second) it->second = dist2;
   }
-  for (const auto& [address, distance] : next) ++buckets[distance < near_m ? 0 : distance < far_m ? 1 : 2];
-  for (int i = 0; i < 3; ++i) g_rt_buckets[i] = buckets[i];
+  for (const auto& [address, dist2] : next) ++buckets[dist2 < near2 ? 0 : dist2 < far2 ? 1 : 2];
+  for (int i = 0; i < 3; ++i) g_rt_buckets[i].store(buckets[i], std::memory_order_relaxed);
   std::unique_lock lock(g_blas_mutex);
   g_blas_distance.swap(next);
 }
@@ -5014,28 +5574,29 @@ bool OnDispatch(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
   SignList(cmd_list, *data, false);
   ProfileWork(cmd_list, *data, 2);
   if (data->post_fix) CorrectPostPass(cmd_list, *data, true);
-  const std::string name = PipelineName(data->current.handle);
-  if (name.find("_Animation") != std::string::npos) {
+  const uint16_t flags = data->pipe_flags;
+  if ((flags & (kPipeAnim | kPipeRtPost)) == 0) return false;
+  if ((flags & kPipeAnim) != 0) {
     ++g_rt_anim;
     // Skinned characters (C[...]_Animation_Skin, P[ChrCustomize]..._Skin) are refit every frame: a stale copy of the
     // player shadows the real one when they move. Vegetation can wait.
-    if (name.find("_Skin") != std::string::npos) data->rt_group_keep = true;
-    if (g_rt_skip.load() & 1) return true;
+    if ((flags & kPipeAnimSkin) != 0) data->rt_group_keep = true;
+    if (g_rt_skip.load(std::memory_order_relaxed) & 1) return true;
     if (!data->rt_group_keep && SkipThisFrame(PredictedInterval(data->signature, data->rt_group), data->rt_group)) {
       data->rt_group_anim_skipped = true;
       return true;
     }
     data->rt_group_animated = true;
-  } else if ((g_rt_skip.load() & 8) && name.rfind("GXRtPost_", 0) == 0) {
+  } else if ((g_rt_skip.load(std::memory_order_relaxed) & 8) && (flags & kPipeRtPost) != 0) {
     return true;
-  } else if (RawMode() == 2 && name == "GXRtPost_DenoiseATrousFilter") {
+  } else if (RawMode() == 2 && (flags & kPipeRtAtrous) != 0) {
     // g_denoiseParam (b0): blendWeight at byte 136 (1 and 0.4 in the game's two passes); 0 keeps the input
     EditBoundConstants(cmd_list, shader_stage::compute, 0, 136, 1, [](float* v) {
       if (v[0] == 0.0f) return false;
       v[0] = 0.0f;
       return true;
     });
-  } else if (name == "GXRtPost_VarianceGuidedShadow") {
+  } else if ((flags & kPipeRtVarShadow) != 0) {
     ++g_rt_denoise;
     // g_denoiseParam (b0) starts with TextureRect (uint2): the render size for the shadows, half of it for the AO.
     bool shadows = true;
@@ -5099,9 +5660,16 @@ bool OnBuildAccelerationStructure(command_list* cmd_list, acceleration_structure
   ++g_rt_refits;
   // D3D12: an acceleration structure's view is its GPU address (reshade_api_resource.hpp).
   const uint32_t interval = keep ? 1u : RefitInterval(dest.handle);
+  const uint64_t gkey = GroupKey(data->signature, group);
+  bool changed = true;
   {
-    std::unique_lock lock(g_blas_mutex);
-    g_group_interval[GroupKey(data->signature, group)] = interval;
+    std::shared_lock rlock(g_blas_mutex);
+    const auto it = g_group_interval.find(gkey);
+    if (it != g_group_interval.end() && it->second == interval) changed = false;
+  }
+  if (changed) {
+    std::unique_lock wlock(g_blas_mutex);
+    g_group_interval[gkey] = interval;
   }
   bool skip = SkipThisFrame(interval, group);
   // The animation dispatches decided with last frame's interval; when this one differs, the refit still follows them.
@@ -5171,24 +5739,24 @@ bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size);
 
 std::atomic<uint64_t> g_rt_sample_no_record{0};
 
-void EditRayGenSamples(device* dev, resource raygen, uint64_t raygen_offset, uint64_t raygen_size) {
-  // ReShade passes resource 0 and the GPU address as the offset when it does not know the shader table's buffer.
-  void* record = nullptr;
-  if (raygen_size < 40 || raygen_size > 4096 || !ResolveUpload(&raygen, &raygen_offset, raygen_size) ||
-      !dev->map_buffer_region(raygen, raygen_offset, raygen_size, map_access::read_only, &record)) {
+void EditRayGenSamples(device* dev, const uint8_t* record_bytes, uint64_t raygen_size) {
+  uint32_t shadow = g_rt_shadow_samples.load(std::memory_order_relaxed);
+  uint32_t ao = g_rt_ao_samples.load(std::memory_order_relaxed);
+  const bool our_ao = OurAoActive();
+  if (ao == 0 && our_ao) ao = 1;
+  if (shadow == 0 && our_ao) shadow = 1;
+  const int ao_alpha = g_rt_ao_alpha.load(std::memory_order_relaxed);
+  const int shadow_alpha = g_rt_shadow_alpha.load(std::memory_order_relaxed);
+  const float ao_length = g_rt_ao_length.load(std::memory_order_relaxed);
+  const float shadow_far = g_rt_shadow_far.load(std::memory_order_relaxed);
+  if (ao == 0 && shadow == 0 && ao_alpha < 0 && shadow_alpha < 0 && ao_length <= 0.0f && shadow_far <= 0.0f) return;
+  if (record_bytes == nullptr || raygen_size < 40) {
     ++g_rt_sample_no_record;
     return;
   }
   uint64_t args[4] = {};
   const size_t count = (std::min)(static_cast<size_t>((raygen_size - 32) / 8), size_t{4});
-  std::memcpy(args, static_cast<const uint8_t*>(record) + 32, count * 8);
-  dev->unmap_buffer_region(raygen);
-  uint32_t shadow = g_rt_shadow_samples.load();
-  uint32_t ao = g_rt_ao_samples.load();
-  // While our AO feeds Ray Reconstruction, our shader traces both at 1 ray per pixel and RR denoises them (the game
-  // uses 2 shadow rays on Maximum); the game's half-size AO dispatch is skipped then, so the AO count is ours alone.
-  if (ao == 0 && OurAoActive()) ao = 1;
-  if (shadow == 0 && OurAoActive()) shadow = 1;
+  std::memcpy(args, record_bytes + 32, count * 8);
   static std::atomic<bool> logged{false};
   const bool log_now = !logged.exchange(true);
   std::string log_text;
@@ -5234,10 +5802,10 @@ void EditRayGenSamples(device* dev, resource raygen, uint64_t raygen_offset, uin
       RayGenFields want = now;
       if (ao != 0) want.ao_samples = ao;
       if (shadow != 0) want.shadow_samples = shadow;
-      if (g_rt_ao_alpha.load() >= 0) want.ao_alpha = static_cast<uint32_t>(g_rt_ao_alpha.load());
-      if (g_rt_shadow_alpha.load() >= 0) want.shadow_alpha = static_cast<uint32_t>(g_rt_shadow_alpha.load());
-      if (g_rt_ao_length.load() > 0.0f) want.ao_length = g_rt_ao_length.load();
-      if (g_rt_shadow_far.load() > 0.0f) want.shadow_far = g_rt_shadow_far.load();
+      if (ao_alpha >= 0) want.ao_alpha = static_cast<uint32_t>(ao_alpha);
+      if (shadow_alpha >= 0) want.shadow_alpha = static_cast<uint32_t>(shadow_alpha);
+      if (ao_length > 0.0f) want.ao_length = ao_length;
+      if (shadow_far > 0.0f) want.shadow_far = shadow_far;
       if (!(want == now)) {
         want.Write(static_cast<uint8_t*>(cb));
         ++g_rt_sample_edits;
@@ -5382,6 +5950,7 @@ void CopyShadowOutput(command_list* cmd_list, uint32_t width, uint32_t height) {
         have.texture.format != desc.texture.format) {
       std::lock_guard retire(g_dlss_mutex);
       g_retired.push_back({g_rt_ao_copy, g_frame.load()});
+      g_has_retired.store(true, std::memory_order_relaxed);
       g_rt_ao_copy = {0};
     }
   }
@@ -5430,27 +5999,22 @@ void WriteFrameIndex(command_list* cmd_list) {
 // Routes the game's ray generation dispatches: rtgen 1 (the exact port) always, 2-4 only while Ray Reconstruction
 // runs (OurAoActive); otherwise the game's own shaders run. True when the game's dispatch is to be skipped: the sun
 // shadows ran with our shader instead, or the game's half-size AO is not needed.
-bool RouteRayGen(command_list* cmd_list, resource raygen, uint64_t raygen_offset, uint64_t raygen_size, resource miss,
+bool RouteRayGen(command_list* cmd_list, const uint8_t* record_in, uint64_t raygen_size, resource miss,
                  uint64_t miss_offset, uint64_t miss_size, uint64_t miss_stride, resource hit, uint64_t hit_offset,
                  uint64_t hit_size, uint64_t hit_stride, resource callable, uint64_t callable_offset,
                  uint64_t callable_size, uint64_t callable_stride, uint32_t width, uint32_t height, uint32_t depth) {
-  const int mode = g_rt_shadow_raygen.load();
+  const int mode = g_rt_shadow_raygen.load(std::memory_order_relaxed);
   const bool our_ao = OurAoActive();
   if (mode == 0 || (mode >= 2 && !our_ao) || raygen_size < D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES ||
       raygen_size > kRayGenSlotBytes)
     return false;
-  device* const dev = cmd_list->get_device();
-  resource buffer = raygen;
-  uint64_t offset = raygen_offset;
-  void* mapped = nullptr;
-  if (!ResolveUpload(&buffer, &offset, raygen_size) ||
-      !dev->map_buffer_region(buffer, offset, raygen_size, map_access::read_only, &mapped)) {
+  if (record_in == nullptr) {
     ++g_rt_raygen_unmapped;
     return false;
   }
+  device* const dev = cmd_list->get_device();
   uint8_t record[kRayGenSlotBytes];
-  std::memcpy(record, mapped, static_cast<size_t>(raygen_size));
-  dev->unmap_buffer_region(buffer);
+  std::memcpy(record, record_in, static_cast<size_t>(raygen_size));
   if (erdlss::rt_pipeline::IsGameAo(record)) {
     if (!our_ao) return false;
     ++g_rt_ao_skipped;
@@ -5482,7 +6046,32 @@ bool OnDispatchRays(command_list* cmd_list, resource raygen, uint64_t raygen_off
   if (auto* const data = cmd_list->get_private_data<CmdData>()) ProfileWork(cmd_list, *data, 3);
   ++g_rt_rays;
   g_last_rays_frame = g_frame.load();
-  EditRayGenSamples(cmd_list->get_device(), raygen, raygen_offset, raygen_size);
+  // Map and read the upload-heap raygen shader record at most once for both EditRayGenSamples and RouteRayGen.
+  const bool our_ao = OurAoActive();
+  const int raygen_mode = g_rt_shadow_raygen.load(std::memory_order_relaxed);
+  const bool want_route = raygen_mode != 0 && (raygen_mode < 2 || our_ao);
+  const bool want_edit = our_ao || g_rt_shadow_samples.load(std::memory_order_relaxed) != 0 ||
+                         g_rt_ao_samples.load(std::memory_order_relaxed) != 0 ||
+                         g_rt_ao_alpha.load(std::memory_order_relaxed) >= 0 ||
+                         g_rt_shadow_alpha.load(std::memory_order_relaxed) >= 0 ||
+                         g_rt_ao_length.load(std::memory_order_relaxed) > 0.0f ||
+                         g_rt_shadow_far.load(std::memory_order_relaxed) > 0.0f;
+  uint8_t record_buf[kRayGenSlotBytes];
+  const uint8_t* record_ptr = nullptr;
+  if ((want_route || want_edit) && raygen_size >= D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES &&
+      raygen_size <= kRayGenSlotBytes) {
+    device* const dev = cmd_list->get_device();
+    resource buf = raygen;
+    uint64_t off = raygen_offset;
+    void* mapped = nullptr;
+    if (ResolveUpload(&buf, &off, raygen_size) &&
+        dev->map_buffer_region(buf, off, raygen_size, map_access::read_only, &mapped) && mapped != nullptr) {
+      std::memcpy(record_buf, mapped, static_cast<size_t>(raygen_size));
+      dev->unmap_buffer_region(buf);
+      record_ptr = record_buf;
+    }
+  }
+  if (want_edit) EditRayGenSamples(cmd_list->get_device(), record_ptr, raygen_size);
   const int mode = g_rt_random_mode.load();
   bool logging;
   {
@@ -5512,10 +6101,11 @@ bool OnDispatchRays(command_list* cmd_list, resource raygen, uint64_t raygen_off
       }
     }
   }
-  if ((g_rt_skip.load() & 4) != 0) return true;
-  return RouteRayGen(cmd_list, raygen, raygen_offset, raygen_size, miss, miss_offset, miss_size, miss_stride, hit,
-                     hit_offset, hit_size, hit_stride, callable, callable_offset, callable_size, callable_stride, width,
-                     height, depth);
+  if ((g_rt_skip.load(std::memory_order_relaxed) & 4) != 0) return true;
+  if (!want_route) return false;
+  return RouteRayGen(cmd_list, record_ptr, raygen_size, miss, miss_offset, miss_size, miss_stride, hit, hit_offset,
+                     hit_size, hit_stride, callable, callable_offset, callable_size, callable_stride, width, height,
+                     depth);
 }
 
 bool KeyPressed(int vk) {
@@ -5650,7 +6240,7 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     g_passlog.clear();
     g_passlog_frame = 0;
   }
-  if (!g_retired.empty() && g_device != nullptr) {
+  if (g_has_retired.load(std::memory_order_relaxed) && g_device != nullptr) {
     std::lock_guard lock(g_dlss_mutex);
     for (auto it = g_retired.begin(); it != g_retired.end();) {
       if (frame > it->frame + 8) {
@@ -5659,6 +6249,27 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
       } else {
         ++it;
       }
+    }
+    g_has_retired.store(!g_retired.empty(), std::memory_order_relaxed);
+  }
+  // Reclaim VRAM from optional passes when disabled or unused for >10s, and free deferred retired textures after 8 frames.
+  const uint64_t last_rays = g_last_rays_frame.load(std::memory_order_relaxed);
+  const bool rt_recent = last_rays != 0 && frame < last_rays + 600;
+  const bool keep_rr = g_config.enabled && g_config.ray_reconstruction && rt_recent;
+  if (g_rr_guides.ready()) g_rr_guides.Trim(frame, keep_rr);
+  if (g_stretch.ready()) g_stretch.Trim(frame, g_config.enabled && g_config.render_scale < 1.0f);
+  if (g_object_blur.ready()) g_object_blur.Trim(frame, g_config.object_blur);
+  if (g_water_ssr.ready()) {
+    std::lock_guard ssr_lock(g_ssr_mutex);
+    g_water_ssr.Trim(frame, SsrWanted());
+  }
+  if ((!keep_rr || g_rt_shadow_raygen.load(std::memory_order_relaxed) < 2) && g_rt_ao_copy != 0) {
+    std::lock_guard ao_lock(g_rt_ao_mutex);
+    if (g_rt_ao_copy != 0) {
+      std::lock_guard retire(g_dlss_mutex);
+      g_retired.push_back({g_rt_ao_copy, frame});
+      g_has_retired.store(true, std::memory_order_relaxed);
+      g_rt_ao_copy = {0};
     }
   }
 }
@@ -5732,6 +6343,12 @@ void OnReshadePresent(effect_runtime* runtime) {
   if ((trees || g_config.npc_motion) && !(g_config.wind_motion && g_config.wind_mode == 0) && !g_wind_ready.load() &&
       !g_trees_failed.load())
     StartTrees(runtime);
+  if (trees && g_wind_ready.load() && !g_trees_pipelines_added.load()) {
+    std::lock_guard lock(g_wind_mutex);
+    for (auto& [pipeline, source] : g_wind_sources)
+      if (IsTreeMaterial(source.name) && !g_wind.IsWindPipeline(pipeline)) AddWindPipeline(pipeline, source);
+    g_trees_pipelines_added = true;
+  }
   if (g_config.npc_motion && g_wind_ready.load() && !g_skin.ready() && !g_skin_failed.load()) StartSkin();
   static std::string dump_request;  // the pending "mv" command, answered once its frames are saved
   static std::string burst_request;  // the armed "burst" command, pending as a dump once it fires
@@ -5814,6 +6431,7 @@ void OnReshadePresent(effect_runtime* runtime) {
     }
     return;
   }
+  if (!g_config.remote_control) return;
   static uint64_t counter = 0;
   if (++counter % 10 != 0) return;
   const fs::path request = g_addon_dir / L"remote.txt";

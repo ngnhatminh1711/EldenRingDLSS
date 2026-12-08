@@ -192,16 +192,11 @@ bool SkinMotion::RecordJobs(ID3D12GraphicsCommandList* cmd, int slot, const std:
   cmd->SetComputeRootUnorderedAccessView(kStore, store_->GetGPUVirtualAddress());
   cmd->SetComputeRootUnorderedAccessView(kResults,
                                          results_->GetGPUVirtualAddress() + uint64_t{kResultsPerList} * kResultSize * slot);
-  const float max_distance = max_distance_.load();
+  const float max_distance = max_distance_.load(std::memory_order_relaxed);
   const float max_distance2 = max_distance * max_distance;
-  const float test_offset = test_offset_.load();
-  const uint32_t max_bones = max_bones_.load();
-  auto bind = [&](const Job& job, uint32_t result_base, uint32_t result_count) {
-    cmd->SetComputeRootConstantBufferView(kBones, job.bones);
-    cmd->SetComputeRootConstantBufferView(kInstances, job.instances);
-    cmd->SetComputeRootConstantBufferView(kIdxParam, job.idx_param);
-    cmd->SetComputeRootShaderResourceView(kIndexBuffer, job.index_buffer);
-    cmd->SetComputeRootUnorderedAccessView(kPrev, job.prev);
+  const float test_offset = test_offset_.load(std::memory_order_relaxed);
+  const uint32_t max_bones = max_bones_.load(std::memory_order_relaxed);
+  auto bind_args = [&](const Job& job, uint32_t result_base, uint32_t result_count) {
     uint32_t args[kArgCount] = {job.instance_count, job.part,  kSlots - 1,         job.window_bones, job.store_offset,
                                 max_bones,          0,         job.instance_slots, job.index_entries, 0,
                                 result_base,        result_count};
@@ -210,19 +205,20 @@ bool SkinMotion::RecordJobs(ID3D12GraphicsCommandList* cmd, int slot, const std:
     cmd->SetComputeRoot32BitConstants(kArgs, kArgCount, args, 0);
   };
   // All lookups first, without barriers between them: a lookup reads last frame's table, which nothing writes this
-  // frame, and adds to this frame's with atomics. Then one barrier and a pass per bone window. With the patches in
-  // draw order and a barrier after each, 300 draws at a castle courtyard took 5.3 ms (2026-10-21): every lookup ran
-  // alone. A window's draws are kept together, so its results are one range; it is drawn with the largest view of
-  // its bones, the one that made it.
-  std::vector<uint32_t> order(jobs.size());
-  std::iota(order.begin(), order.end(), 0u);
-  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return jobs[a].prev < jobs[b].prev; });
+  // frame, and adds to this frame's with atomics. Then one barrier on results_ and a pass per bone window.
   struct WindowRange {
     uint32_t job, base, count;
   };
-  std::vector<WindowRange> windows;
+  thread_local std::vector<uint32_t> order;
+  thread_local std::vector<WindowRange> windows;
+  order.resize(jobs.size());
+  std::iota(order.begin(), order.end(), 0u);
+  std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return jobs[a].prev < jobs[b].prev; });
+  windows.clear();
   uint32_t results = 0;
   cmd->SetPipelineState(lookup_pso_);
+  cmd->SetComputeRootConstantBufferView(kBones, jobs[order[0]].bones);
+  cmd->SetComputeRootUnorderedAccessView(kPrev, jobs[order[0]].prev);
   for (const uint32_t i : order) {
     const Job& job = jobs[i];
     if (windows.empty() || jobs[windows.back().job].prev != job.prev) windows.push_back({i, results, 0});
@@ -232,19 +228,25 @@ bool SkinMotion::RecordJobs(ID3D12GraphicsCommandList* cmd, int slot, const std:
       ++refused_;
       continue;
     }
-    bind(job, results, 0);
+    cmd->SetComputeRootConstantBufferView(kInstances, job.instances);
+    cmd->SetComputeRootConstantBufferView(kIdxParam, job.idx_param);
+    cmd->SetComputeRootShaderResourceView(kIndexBuffer, job.index_buffer);
+    bind_args(job, results, 0);
     cmd->Dispatch((job.instance_count + 63) / 64, 1, 1);
     results += job.instance_count;
     window.count = results - window.base;
   }
   D3D12_RESOURCE_BARRIER uav = {};
-  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;  // all unordered access
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  uav.UAV.pResource = results_;
   cmd->ResourceBarrier(1, &uav);
   cmd->SetPipelineState(resolve_pso_);
   for (const WindowRange& window : windows) {
     const Job& job = jobs[window.job];
-    bind(job, window.base, window.count);
-    cmd->Dispatch((job.window_bones * 3 + 63) / 64, 1, 1);
+    cmd->SetComputeRootConstantBufferView(kBones, job.bones);
+    cmd->SetComputeRootUnorderedAccessView(kPrev, job.prev);
+    bind_args(job, window.base, window.count);
+    cmd->Dispatch((job.window_bones + 63) / 64, 1, 1);
   }
   ++submissions_;
   return true;
@@ -265,16 +267,19 @@ void SkinMotion::RecordFrameEnd(ID3D12GraphicsCommandList* cmd) {
   cmd->ResourceBarrier(1, &uav);
   cmd->SetPipelineState(advance_pso_);  // ... and move on to it
   cmd->Dispatch(1, 1, 1);
-  const D3D12_RESOURCE_BARRIER to =
-      Transition(table_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  cmd->ResourceBarrier(1, &to);
-  cmd->CopyBufferRegion(readback_, 0, table_, 0, kStatsSize);
-  const D3D12_RESOURCE_BARRIER back =
-      Transition(table_, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  cmd->ResourceBarrier(1, &back);
+  if (stats_requested_.exchange(false, std::memory_order_relaxed)) {
+    const D3D12_RESOURCE_BARRIER to =
+        Transition(table_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cmd->ResourceBarrier(1, &to);
+    cmd->CopyBufferRegion(readback_, 0, table_, 0, kStatsSize);
+    const D3D12_RESOURCE_BARRIER back =
+        Transition(table_, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->ResourceBarrier(1, &back);
+  }
 }
 
 std::string SkinMotion::Stats(uint64_t frame) {
+  stats_requested_.store(true, std::memory_order_relaxed);
   uint32_t gpu[4] = {};
   void* mapped = nullptr;
   const D3D12_RANGE all = {0, kStatsSize};

@@ -156,7 +156,10 @@ void TaaJitter::Apply(uint32_t phases) {
       if (search_.joinable()) search_.join();
       search_ = std::thread([this] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        if (searches_ > 0) std::this_thread::sleep_for(std::chrono::seconds(3));
+        if (searches_ > 0) {
+          const int delay = searches_ <= 1 ? 3 : searches_ == 2 ? 6 : searches_ == 3 ? 12 : 30;
+          std::this_thread::sleep_for(std::chrono::seconds(delay));
+        }
         Search();
       });
     }

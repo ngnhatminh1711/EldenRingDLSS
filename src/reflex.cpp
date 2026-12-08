@@ -31,7 +31,10 @@ bool Reflex::Init(ID3D12Device* device) {
     status_ = "Reflex unsupported by this GPU or driver (" + std::to_string(static_cast<int>(probe)) + ")";
     return false;
   }
-  device_ = device;
+  LARGE_INTEGER freq = {};
+  QueryPerformanceFrequency(&freq);
+  qpc_freq_ = freq.QuadPart > 0 ? freq.QuadPart : 1;
+  device_.store(device, std::memory_order_release);
   status_ = "ready";
   return true;
 }
@@ -73,12 +76,11 @@ void Reflex::AfterPresent() {
   if (!active()) return;
   Marker(PRESENT_END);
   // The next frame starts here: the driver sleeps as long as it takes for that frame to reach an idle GPU.
-  LARGE_INTEGER frequency, start, end;
-  QueryPerformanceFrequency(&frequency);
+  LARGE_INTEGER start, end;
   QueryPerformanceCounter(&start);
-  NvAPI_D3D_Sleep(device_);
+  NvAPI_D3D_Sleep(device_.load(std::memory_order_relaxed));
   QueryPerformanceCounter(&end);
-  const auto us = static_cast<uint64_t>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart);
+  const auto us = static_cast<uint64_t>((end.QuadPart - start.QuadPart) * 1000000 / qpc_freq_);
   sleep_us_ += us;
   ++sleep_count_;
   uint64_t max = sleep_max_us_.load();
@@ -91,7 +93,9 @@ void Reflex::AfterPresent() {
 }
 
 void Reflex::OnSubmit() {
-  if (!active() || submit_marked_.exchange(true)) return;
+  if (!active() || submit_marked_.load(std::memory_order_relaxed) ||
+      submit_marked_.exchange(true, std::memory_order_relaxed))
+    return;
   Marker(RENDERSUBMIT_START);
 }
 

@@ -29,10 +29,11 @@ class GpuProfiler {
   // Records the CPU frames [first, first + frames).
   void Arm(uint64_t first, uint32_t frames, const std::string& name);
   bool capturing(uint64_t frame) const {
-    return armed_.load() && frame >= first_.load() && frame < end_.load();
+    return armed_.load(std::memory_order_relaxed) && frame >= first_.load(std::memory_order_relaxed) &&
+           frame < end_.load(std::memory_order_relaxed);
   }
-  bool armed() const { return armed_.load(); }
-  uint64_t end() const { return end_.load(); }
+  bool armed() const { return armed_.load(std::memory_order_relaxed); }
+  uint64_t end() const { return end_.load(std::memory_order_relaxed); }
   void set_frequency(uint64_t ticks_per_second) { frequency_ = ticks_per_second; }
 
   // A command list was reset: its segments start over.

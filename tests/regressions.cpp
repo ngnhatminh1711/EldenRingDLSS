@@ -695,6 +695,223 @@ void CheckTreeWind() {
   wind.Shutdown();
 }
 
+// Exercises Phase 2 Stretch (render-size temp, bilinear R11G11B10_FLOAT with clamp, nearest R16G16_FLOAT, fast
+// subrect R32_FLOAT depth copy for D32S8/D32) and ObjectBlur (subrect CopyTextureRegion + SharedSrvRing) on the real
+// GPU with the D3D12 debug layer enabled.
+void CheckStretchAndBlur() {
+  Microsoft::WRL::ComPtr<ID3D12Debug> debug;
+  const bool validated = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+  if (validated) debug->EnableDebugLayer();
+  Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
+  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "create DXGI factory");
+  Check(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                      IID_PPV_ARGS(&adapter))), "select GPU");
+  Check(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))),
+        "create D3D12 device");
+  Microsoft::WRL::ComPtr<ID3D12InfoQueue> info_queue;
+  device.As(&info_queue);
+
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+  const D3D12_COMMAND_QUEUE_DESC qd = {};
+  Check(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))), "create queue");
+  Check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))),
+        "create allocator");
+  Check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                            IID_PPV_ARGS(&list))), "create list");
+  Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create fence");
+
+  erdlss::SharedSrvRing ring;
+  Check(ring.Init(device.Get()), "init SharedSrvRing");
+  erdlss::Stretch stretch;
+  Check(stretch.Init(device.Get(), &ring), stretch.status().c_str());
+  erdlss::ObjectBlur blur;
+  Check(blur.Init(device.Get(), &ring), blur.status().c_str());
+
+  constexpr uint32_t kW = 64, kH = 32, kSubW = 32, kSubH = 16;
+  const auto make_tex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = kW;
+    d.Height = kH;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = fmt;
+    d.SampleDesc.Count = 1;
+    d.Flags = flags;
+    Microsoft::WRL::ComPtr<ID3D12Resource> res;
+    Check(SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&res))),
+          "create stretch test texture");
+    return res;
+  };
+  constexpr D3D12_RESOURCE_STATES kPsr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  auto emissive = make_tex(DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET);
+  auto motion = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                         D3D12_RESOURCE_STATE_RENDER_TARGET);
+  auto full_mv = make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_RENDER_TARGET);
+  auto d32s8 = make_tex(DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE);
+  auto d32 = make_tex(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                      D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtv_heap, dsv_heap;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+  Check(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap))), "rtv heap");
+  hd = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+  Check(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsv_heap))), "dsv heap");
+  const UINT rtv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  const UINT dsv_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+  D3D12_CPU_DESCRIPTOR_HANDLE r0 = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+  D3D12_CPU_DESCRIPTOR_HANDLE r1 = {r0.ptr + rtv_inc}, r2 = {r0.ptr + 2 * rtv_inc};
+  device->CreateRenderTargetView(emissive.Get(), nullptr, r0);
+  device->CreateRenderTargetView(motion.Get(), nullptr, r1);
+  device->CreateRenderTargetView(full_mv.Get(), nullptr, r2);
+  D3D12_CPU_DESCRIPTOR_HANDLE ds0 = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+  D3D12_CPU_DESCRIPTOR_HANDLE ds1 = {ds0.ptr + dsv_inc};
+  D3D12_DEPTH_STENCIL_VIEW_DESC dv = {};
+  dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+  dv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  device->CreateDepthStencilView(d32s8.Get(), &dv, ds0);
+  dv.Format = DXGI_FORMAT_D32_FLOAT;
+  device->CreateDepthStencilView(d32.Get(), &dv, ds1);
+
+  // Fill active subrect [0..32, 0..16] with distinct values and garbage outside it.
+  const float bright[4] = {8.0f, 4.0f, 2.0f, 1.0f}, left_val[4] = {1.0f, 0.0f, 0.0f, 0.0f},
+              right_val[4] = {3.0f, 0.0f, 0.0f, 0.0f};
+  list->ClearRenderTargetView(r0, bright, 0, nullptr);  // poison outside subrect
+  const D3D12_RECT left_sub = {0, 0, 16, kSubH}, right_sub = {16, 0, kSubW, kSubH};
+  list->ClearRenderTargetView(r0, left_val, 1, &left_sub);
+  list->ClearRenderTargetView(r0, right_val, 1, &right_sub);
+
+  const float cam_mv[4] = {0.25f, -0.5f, 0, 0}, obj_mv[4] = {0.75f, 0.25f, 0, 0};
+  list->ClearRenderTargetView(r1, cam_mv, 0, nullptr);
+  list->ClearRenderTargetView(r2, obj_mv, 0, nullptr);
+  // RecordCameraCopy with subrect CopyTextureRegion while `motion` is in RENDER_TARGET.
+  Check(blur.RecordCameraCopy(list.Get(), motion.Get(), kSubW, kSubH), "ObjectBlur subrect RecordCameraCopy");
+
+  list->ClearDepthStencilView(ds0, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.1f, 0x5A, 0, nullptr);
+  const D3D12_RECT d_box = {0, 0, kSubW, kSubH};
+  list->ClearDepthStencilView(ds0, D3D12_CLEAR_FLAG_DEPTH, 0.625f, 0, 1, &d_box);
+  list->ClearDepthStencilView(ds1, D3D12_CLEAR_FLAG_DEPTH, 0.125f, 0, 0, nullptr);
+  list->ClearDepthStencilView(ds1, D3D12_CLEAR_FLAG_DEPTH, 0.875f, 0, 1, &d_box);
+
+  D3D12_RESOURCE_BARRIER to_read[5] = {
+      erdlss::Transition(emissive.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kPsr),
+      erdlss::Transition(motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kPsr),
+      erdlss::Transition(full_mv.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      erdlss::Transition(d32s8.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                         D3D12_RESOURCE_STATE_DEPTH_READ | kPsr),
+      erdlss::Transition(d32.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kPsr),
+  };
+  list->ResourceBarrier(5, to_read);
+
+  // Run ObjectBlur::RecordTransform using the shared ring, then all 4 Stretch passes in a batch (single SetDescriptorHeaps).
+  Check(blur.RecordTransform(list.Get(), full_mv.Get(), motion.Get(), kPsr, kSubW, kSubH),
+        "ObjectBlur RecordTransform");
+  Check(stretch.Run(list.Get(), d32s8.Get(), D3D12_RESOURCE_STATE_DEPTH_READ | kPsr, kSubW, kSubH, true),
+        "Stretch D32S8");
+  Check(stretch.Run(list.Get(), d32.Get(), kPsr, kSubW, kSubH, false), "Stretch D32");
+  Check(stretch.Run(list.Get(), motion.Get(), kPsr, kSubW, kSubH, false), "Stretch R16G16");
+  Check(stretch.Run(list.Get(), emissive.Get(), kPsr, kSubW, kSubH, false), "Stretch R11G11B10 bilinear");
+
+  // Read back d32s8 depth plane and emissive to verify exact float32 depth and clamped bilinear emissive.
+  struct Rb {
+    ID3D12Resource* tex;
+    D3D12_RESOURCE_STATES state;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT64 bytes;
+    Microsoft::WRL::ComPtr<ID3D12Resource> buf;
+  };
+  Rb rbs[2] = {{d32s8.Get(), D3D12_RESOURCE_STATE_DEPTH_READ | kPsr, {}, 0, nullptr},
+               {emissive.Get(), kPsr, {}, 0, nullptr}};
+  for (Rb& r : rbs) {
+    const D3D12_RESOURCE_DESC td = r.tex->GetDesc();
+    device->GetCopyableFootprints(&td, 0, 1, 0, &r.fp, nullptr, nullptr, &r.bytes);
+    r.buf.Attach(erdlss::CreateBuffer(device.Get(), r.bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+    D3D12_RESOURCE_BARRIER b = erdlss::Transition(r.tex, r.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {r.buf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = r.fp;
+    D3D12_TEXTURE_COPY_LOCATION src = {r.tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    src.SubresourceIndex = 0;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    b = erdlss::Transition(r.tex, D3D12_RESOURCE_STATE_COPY_SOURCE, r.state);
+    list->ResourceBarrier(1, &b);
+  }
+
+  Check(SUCCEEDED(list->Close()), "close stretch test list");
+  ID3D12CommandList* lists[] = {list.Get()};
+  queue->ExecuteCommandLists(1, lists);
+  Check(SUCCEEDED(queue->Signal(fence.Get(), 1)), "signal stretch test");
+  HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  Check(ev != nullptr && SUCCEEDED(fence->SetEventOnCompletion(1, ev)) && WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0,
+        "wait stretch test");
+  CloseHandle(ev);
+
+  // Verify D32S8 stretched depth at bottom-right (63, 31) is exact 0.625f (not poisoned 0.1f).
+  {
+    void* p = nullptr;
+    const D3D12_RANGE range = {0, static_cast<SIZE_T>(rbs[0].bytes)};
+    Check(SUCCEEDED(rbs[0].buf->Map(0, &range, &p)) && p != nullptr, "map depth readback");
+    const auto* row = static_cast<const uint8_t*>(p) + 31 * rbs[0].fp.Footprint.RowPitch;
+    float d_br = 0;
+    std::memcpy(&d_br, row + 63 * sizeof(float), sizeof(float));
+    rbs[0].buf->Unmap(0, nullptr);
+    Check(d_br == 0.625f, "D32S8 stretched depth must match exact IEEE-754 float32 subrect value");
+  }
+  // Verify R11G11B10 bilinear emissive: middle boundary (x=31/32) blends between 1.0 and 3.0, and right edge (x=63)
+  // stays at 3.0 (never bleeds into the 8.0 poison outside the active subrect).
+  {
+    void* p = nullptr;
+    const D3D12_RANGE range = {0, static_cast<SIZE_T>(rbs[1].bytes)};
+    Check(SUCCEEDED(rbs[1].buf->Map(0, &range, &p)) && p != nullptr, "map emissive readback");
+    const auto unpack_r11 = [](uint32_t packed) -> float {
+      const uint32_t bits = packed & 0x7FFu;
+      const uint32_t exp = (bits >> 6) & 0x1Fu, mant = bits & 0x3Fu;
+      if (exp == 0) return std::ldexp(static_cast<float>(mant), -20);
+      return std::ldexp(static_cast<float>(64 + mant), static_cast<int>(exp) - 21);
+    };
+    const auto* row = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(p) + 15 * rbs[1].fp.Footprint.RowPitch);
+    const float r_left = unpack_r11(row[10]);
+    const float r_mid = unpack_r11(row[31]);
+    const float r_edge = unpack_r11(row[63]);
+    rbs[1].buf->Unmap(0, nullptr);
+    Check(std::fabs(r_left - 1.0f) < 0.05f, "emissive left interior stays 1.0");
+    Check(r_mid > 1.1f && r_mid < 2.9f, "emissive boundary smoothly bilinearly interpolated");
+    Check(std::fabs(r_edge - 3.0f) < 0.05f, "emissive right edge clamped to 3.0 with zero subrect bleed");
+  }
+
+  uint64_t debug_errors = 0;
+  if (info_queue) {
+    const UINT64 n = info_queue->GetNumStoredMessages();
+    for (UINT64 i = 0; i < n; ++i) {
+      SIZE_T len = 0;
+      info_queue->GetMessage(i, nullptr, &len);
+      std::vector<uint8_t> buf(len);
+      auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+      if (SUCCEEDED(info_queue->GetMessage(i, msg, &len)) &&
+          (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION || msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR)) {
+        std::fprintf(stderr, "D3D12 ERROR: %s\n", msg->pDescription);
+        ++debug_errors;
+      }
+    }
+  }
+  Check(debug_errors == 0, "Stretch + ObjectBlur + SharedSrvRing must produce zero D3D12 Debug Layer errors");
+  blur.Shutdown();
+  stretch.Shutdown();
+  ring.Shutdown();
+  std::printf("stretch+blur GPU checked: D32S8/D32/R16G16/R11G11B10(bilinear)+ObjectBlur+SharedSrvRing, debug layer %s\n",
+              validated ? "on (0 errors)" : "off");
+}
+
 // After a game update: the version-specific lookups (the TAA filter's vtable through the RTTI, the resolution
 // scale's code pattern) against an eldenring.exe, mapped as an image without running it.
 void CheckGameExe(const std::wstring& path) {
@@ -721,12 +938,13 @@ int wmain(int argc, wchar_t** argv) {
     CheckLiveBlur();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--gpu") CheckGpuWrappers(fs::absolute(argv[2]).wstring());
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
+    else if (argc == 2 && std::wstring_view(argv[1]) == L"--stretch") CheckStretchAndBlur();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--npc") CheckSkinMotion();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--trees") CheckTreeWind();
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--exe") CheckGameExe(fs::absolute(argv[2]).wstring());
     else if (argc != 1)
       throw std::runtime_error(
-          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --water | --npc | --trees | --exe <eldenring.exe>]");
+          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --water | --stretch | --npc | --trees | --exe <eldenring.exe>]");
     std::printf("PASS: %d regression checks\n", checks);
     return 0;
   } catch (const std::exception& error) {

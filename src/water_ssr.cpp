@@ -36,8 +36,9 @@ uint32_t Covered(uint32_t size, float share) {
 
 }  // namespace
 
-bool WaterSsr::Init(ID3D12Device* device) {
+bool WaterSsr::Init(ID3D12Device* device, SharedSrvRing* shared_ring) {
   device_ = device;
+  shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   const D3D12_DESCRIPTOR_RANGE srv = Range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0);
   D3D12_ROOT_PARAMETER params[2] = {};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -68,9 +69,12 @@ bool WaterSsr::Init(ID3D12Device* device) {
   pso.SampleDesc.Count = 1;
   if (rs_ == nullptr || FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_)))) pso_ = nullptr;
 
-  D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots,
-                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-  bool heaps = SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_ring_)));
+  D3D12_DESCRIPTOR_HEAP_DESC heap = {};
+  bool heaps = true;
+  if (shared_ring_ == nullptr) {
+    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    heaps = SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_ring_)));
+  }
   heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
   heaps = heaps && SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_)));
   heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 * kMips, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -100,12 +104,14 @@ void WaterSsr::Shutdown() {
   for (Retired& r : retired_) Release(r.set);
   retired_.clear();
   Release(set_);
+  reflection_mip0_rt_ = false;
   erdlss::Release(pso_);
   erdlss::Release(rs_);
   erdlss::Release(srv_ring_);
   erdlss::Release(srv_heap_);
   erdlss::Release(rtv_heap_);
   erdlss::Release(dsv_heap_);
+  shared_ring_ = nullptr;
   width_ = height_ = 0;
   bytes_ = 0;
   device_ = nullptr;
@@ -188,20 +194,34 @@ bool WaterSsr::Create(uint32_t width, uint32_t height) {
   dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
   device_->CreateDepthStencilView(set.depth, &dv, dsv_heap_->GetCPUDescriptorHandleForHeapStart());
   set_ = set;
+  reflection_mip0_rt_ = false;
   width_ = width;
   height_ = height;
   return true;
 }
 
-bool WaterSsr::Prepare(uint32_t engine_width, uint32_t engine_height, float share_x, float share_y, uint64_t frame) {
-  frame_ = frame;
+void WaterSsr::Trim(uint64_t frame, bool keep) {
+  if (!keep && set_.reflection != nullptr) {
+    retired_.push_back({set_, frame});
+    set_ = Set();
+    reflection_mip0_rt_ = false;
+    width_ = height_ = 0;
+    engine_width_ = engine_height_ = 0;
+    bytes_ = 0;
+  }
   std::erase_if(retired_, [frame](Retired& r) {
     if (frame < r.frame + kRetireFrames) return false;
     Release(r.set);
     return true;
   });
+}
+
+bool WaterSsr::Prepare(uint32_t engine_width, uint32_t engine_height, float share_x, float share_y, uint64_t frame) {
+  frame_ = frame;
+  Trim(frame, true);
   if (rs_ == nullptr || engine_width == 0 || engine_height == 0) return false;
   if (!(share_x > 0.2f && share_x < 0.99f && share_y > 0.2f && share_y < 0.99f)) {
+    Trim(frame, false);
     status_ = "not needed at this render scale";
     return false;
   }
@@ -254,17 +274,25 @@ bool WaterSsr::ConvertDepth(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dept
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width < width_ / 2 || desc.Height < height_ / 2)
     return false;
 
-  const uint32_t slot = next_++ % kSlots;
-  D3D12_CPU_DESCRIPTOR_HANDLE srv = srv_ring_->GetCPUDescriptorHandleForHeapStart();
-  srv.ptr += static_cast<SIZE_T>(slot) * srv_increment_;
+  SharedSrvRing::Allocation alloc;
+  if (shared_ring_ != nullptr) {
+    alloc = shared_ring_->Allocate(1);
+  } else {
+    const uint32_t slot = next_++ % kSlots;
+    alloc.heap = srv_ring_;
+    alloc.increment = srv_increment_;
+    alloc.cpu = srv_ring_->GetCPUDescriptorHandleForHeapStart();
+    alloc.cpu.ptr += static_cast<SIZE_T>(slot) * srv_increment_;
+    alloc.gpu = srv_ring_->GetGPUDescriptorHandleForHeapStart();
+    alloc.gpu.ptr += static_cast<UINT64>(slot) * srv_increment_;
+  }
+  if (alloc.heap == nullptr) return false;
   D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
   sv.Format = view;
   sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   sv.Texture2D.MipLevels = 1;
-  device_->CreateShaderResourceView(depth, &sv, srv);
-  D3D12_GPU_DESCRIPTOR_HANDLE table = srv_ring_->GetGPUDescriptorHandleForHeapStart();
-  table.ptr += static_cast<UINT64>(slot) * srv_increment_;
+  device_->CreateShaderResourceView(depth, &sv, alloc.cpu);
 
   const uint32_t share_w = Covered(width_, share_x_), share_h = Covered(height_, share_y_);
   const auto source_w = static_cast<uint32_t>(desc.Width);
@@ -278,20 +306,22 @@ bool WaterSsr::ConvertDepth(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dept
                  {Covered(source_w, share_x_), Covered(desc.Height, share_y_)},
                  {depth_param[0], depth_param[1]}};
 
-  const D3D12_RESOURCE_BARRIER to_target[2] = {
-      Transition(set_.linear_depth, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET),
-      Mip(set_.reflection, 0, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET)};
-  cmd->ResourceBarrier(2, to_target);
+  D3D12_RESOURCE_BARRIER to_target[2];
+  UINT to_count = 0;
+  to_target[to_count++] = Transition(set_.linear_depth, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  if (!reflection_mip0_rt_)
+    to_target[to_count++] = Mip(set_.reflection, 0, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  cmd->ResourceBarrier(to_count, to_target);
   // The engine clears its reflection's top mip before the water draws: pixels without water reflect nothing.
+  // Keep mip 0 in RENDER_TARGET across the upcoming water draws until BeginChain/FlushWater needs to read it.
   const float zero[4] = {0, 0, 0, 0};
   cmd->ClearRenderTargetView(rtv_heap_->GetCPUDescriptorHandleForHeapStart(), zero, 0, nullptr);
-  const D3D12_RESOURCE_BARRIER cleared = Mip(set_.reflection, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, kRest);
-  cmd->ResourceBarrier(1, &cleared);
+  reflection_mip0_rt_ = true;
 
-  cmd->SetDescriptorHeaps(1, &srv_ring_);
+  cmd->SetDescriptorHeaps(1, &alloc.heap);
   cmd->SetGraphicsRootSignature(rs_);
   cmd->SetPipelineState(pso_);
-  cmd->SetGraphicsRootDescriptorTable(0, table);
+  cmd->SetGraphicsRootDescriptorTable(0, alloc.gpu);
   cmd->SetGraphicsRoot32BitConstants(1, 8, &constants, 0);
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
@@ -310,8 +340,11 @@ bool WaterSsr::ConvertDepth(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dept
 }
 
 void WaterSsr::BeginWater(ID3D12GraphicsCommandList* cmd, float min_depth, float max_depth) {
-  const D3D12_RESOURCE_BARRIER b = Mip(set_.reflection, 0, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
-  cmd->ResourceBarrier(1, &b);
+  if (!reflection_mip0_rt_) {
+    const D3D12_RESOURCE_BARRIER b = Mip(set_.reflection, 0, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cmd->ResourceBarrier(1, &b);
+    reflection_mip0_rt_ = true;
+  }
   const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
   cmd->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
@@ -323,22 +356,40 @@ void WaterSsr::BeginWater(ID3D12GraphicsCommandList* cmd, float min_depth, float
   cmd->RSSetScissorRects(1, &scissor);
 }
 
-void WaterSsr::EndWater(ID3D12GraphicsCommandList* cmd) {
+void WaterSsr::EndWater(ID3D12GraphicsCommandList*) {
+  // Keep reflection mip 0 in RENDER_TARGET across consecutive water draws; BeginChain or FlushWater transitions it
+  // once to shader-resource before mip downscaling or water lighting reads it.
+}
+
+void WaterSsr::FlushWater(ID3D12GraphicsCommandList* cmd) {
+  if (!reflection_mip0_rt_ || set_.reflection == nullptr) return;
   const D3D12_RESOURCE_BARRIER b = Mip(set_.reflection, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, kRest);
   cmd->ResourceBarrier(1, &b);
+  reflection_mip0_rt_ = false;
 }
 
 bool WaterSsr::BeginChain(ID3D12GraphicsCommandList* cmd, Target target, uint32_t mip) {
   if (set_.reflection == nullptr || mip >= kMips || (target == Target::kBlur && mip == 0)) return false;
   ID3D12Resource* const res = target == Target::kBlur ? set_.blur : set_.reflection;
   const uint32_t level = Level(target, mip);
-  const D3D12_RESOURCE_BARRIER b = Mip(res, level, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
-  cmd->ResourceBarrier(1, &b);
+  D3D12_RESOURCE_BARRIER b[2];
+  UINT n = 0;
+  if (reflection_mip0_rt_) {
+    b[n++] = Mip(set_.reflection, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, kRest);
+    reflection_mip0_rt_ = false;
+  }
+  b[n++] = Mip(res, level, kRest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  cmd->ResourceBarrier(n, b);
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   rtv.ptr += static_cast<SIZE_T>(target == Target::kBlur ? kMips + level : level) * rtv_increment_;
   cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-  const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(MipWidth(mip)), static_cast<float>(MipHeight(mip)), 0, 1};
-  const D3D12_RECT scissor = {0, 0, static_cast<LONG>(MipWidth(mip)), static_cast<LONG>(MipHeight(mip))};
+  const uint32_t mw = MipWidth(mip), mh = MipHeight(mip);
+  const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(mw), static_cast<float>(mh), 0, 1};
+  // Only the scene's share is read by the water lighting pass (plus a 6-texel margin for the 5-tap separable blur
+  // and bilinear edge taps); keeping the full viewport preserves UV mapping while skipping the dead bottom-right area.
+  const uint32_t sw = (std::min)(mw, Covered(mw, share_x_) + 6u);
+  const uint32_t sh = (std::min)(mh, Covered(mh, share_y_) + 6u);
+  const D3D12_RECT scissor = {0, 0, static_cast<LONG>(sw), static_cast<LONG>(sh)};
   cmd->RSSetViewports(1, &viewport);
   cmd->RSSetScissorRects(1, &scissor);
   return true;

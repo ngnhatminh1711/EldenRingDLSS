@@ -5,6 +5,7 @@
 
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -93,5 +94,80 @@ inline D3D12_DESCRIPTOR_RANGE Range(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t c
                                     uint32_t offset) {
   return {type, count, base, 0, offset};
 }
+
+// Shared shader-visible CBV/SRV/UAV descriptor ring so add-on passes share one descriptor heap and avoid redundant
+// SetDescriptorHeaps switches between consecutive passes. Thread-safe allocation via an atomic cursor.
+class SharedSrvRing {
+ public:
+  static constexpr uint32_t kCapacity = 4096;
+  struct Allocation {
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+    uint32_t increment = 0;
+  };
+
+  bool Init(ID3D12Device* device, uint32_t capacity = kCapacity) {
+    if (heap_ != nullptr) return true;
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, capacity,
+                                             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap_)))) {
+      heap_ = nullptr;
+      return false;
+    }
+    heap_->SetName(L"EldenRingDLSS shared SRV ring");
+    capacity_ = capacity;
+    increment_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    cpu_start_ = heap_->GetCPUDescriptorHandleForHeapStart();
+    gpu_start_ = heap_->GetGPUDescriptorHandleForHeapStart();
+    next_.store(0, std::memory_order_relaxed);
+    return true;
+  }
+
+  void Shutdown() {
+    Release(heap_);
+    capacity_ = 0;
+    increment_ = 0;
+    cpu_start_ = {};
+    gpu_start_ = {};
+    next_.store(0, std::memory_order_relaxed);
+  }
+
+  bool ready() const { return heap_ != nullptr; }
+  ID3D12DescriptorHeap* heap() const { return heap_; }
+
+  // Allocates `count` contiguous descriptors without straddling the ring wrap boundary.
+  Allocation Allocate(uint32_t count) {
+    Allocation out;
+    if (heap_ == nullptr || count == 0 || count > capacity_) return out;
+    uint32_t cur = next_.load(std::memory_order_relaxed);
+    uint32_t base = 0;
+    for (;;) {
+      const uint32_t pos = cur % capacity_;
+      uint32_t next_cur;
+      if (pos + count <= capacity_) {
+        base = pos;
+        next_cur = cur + count;
+      } else {
+        base = 0;
+        next_cur = cur + (capacity_ - pos) + count;
+      }
+      if (next_.compare_exchange_weak(cur, next_cur, std::memory_order_relaxed)) break;
+    }
+    out.heap = heap_;
+    out.cpu.ptr = cpu_start_.ptr + static_cast<SIZE_T>(base) * increment_;
+    out.gpu.ptr = gpu_start_.ptr + static_cast<UINT64>(base) * increment_;
+    out.increment = increment_;
+    return out;
+  }
+
+ private:
+  ID3D12DescriptorHeap* heap_ = nullptr;
+  uint32_t capacity_ = 0;
+  uint32_t increment_ = 0;
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu_start_ = {};
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu_start_ = {};
+  std::atomic<uint32_t> next_{0};
+};
 
 }  // namespace erdlss

@@ -23,7 +23,7 @@ class RenderScale {
   bool Set(float scale) const;
 
  private:
-  uintptr_t State() const;
+  uintptr_t State(float* current_scale = nullptr) const;
   uintptr_t global_ = 0;  // address of the pointer to the state object
 };
 

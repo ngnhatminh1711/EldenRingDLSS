@@ -21,8 +21,9 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
 float2 PSMain(float4 position : SV_Position) : SV_Target {
   const int3 p = int3(position.xy, 0);
   const float wind = g_WindDepth.Load(p);
+  if (wind <= 0) discard;
+  if (g_Debug == 2) return float2(1, 1);
   const float scene = g_SceneDepth.Load(p);
-  if (g_Debug == 2 && wind > 0) return float2(1, 1);
-  if (wind <= 0 || abs(wind - scene) > g_DepthTolerance * scene) discard;
+  if (abs(wind - scene) > g_DepthTolerance * scene) discard;
   return g_Debug == 1 ? float2(1, 1) : g_WindVelocity.Load(p);
 }

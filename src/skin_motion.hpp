@@ -115,6 +115,7 @@ class SkinMotion {
   std::atomic<uint32_t> max_bones_{512};
   std::atomic<float> test_offset_{0.0f};
   std::atomic<uint64_t> draws_{0}, windows_made_{0}, window_bytes_{0}, refused_{0}, submissions_{0};
+  std::atomic<bool> stats_requested_{false};
   uint64_t last_frame_ = 0, last_draws_ = 0, last_windows_ = 0, last_bytes_ = 0, last_submissions_ = 0;
   uint32_t last_gpu_[4] = {};
 };

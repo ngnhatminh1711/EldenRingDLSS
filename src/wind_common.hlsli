@@ -42,11 +42,14 @@ void ForceDisplacements(uint instance, float3 pivot, float2 t, out float3 acc_cu
     const bool directional = f.flags.x == 1, gusts = f.flags.y == 1, cone = f.flags.z == 1;
     const float3 d = pivot - f.origin.xyz;
     const float3 v = directional ? f.dir.xyz : d;
-    if (dot(v, v) > 0) {
-      const float dist = sqrt(dot(d, d));
-      const float3 vn = v * rsqrt(dot(v, v));
+    const float v2 = dot(v, v);
+    if (v2 > 0) {
+      const float d2 = dot(d, d);
+      const float inv_d = d2 > 0 ? rsqrt(d2) : 0;
+      const float dist = d2 * inv_d;
+      const float3 vn = v * rsqrt(v2);
       float falloff = saturate(1 - dist / max(f.wave.y, 0.001));
-      if (cone) falloff *= saturate(dot(vn, d * rsqrt(dot(d, d))) * 0.8 + 0.2);
+      if (cone) falloff *= saturate(dot(vn, d * inv_d) * 0.8 + 0.2);
       if (falloff > 0) {
         const bool plane = directional && !cone;
         const float omega = 6.28318 / max(f.wave.x, 0.001);
@@ -59,7 +62,7 @@ void ForceDisplacements(uint instance, float3 pivot, float2 t, out float3 acc_cu
           const float len = f.gust.x * 2;
           const float cycle = f.pulse.y + f.pulse.z + f.pulse.w;
           const float across = dot(float2(vn.z, -vn.x), d.xz) / len;
-          const float wobble = sin(f.gust.x * 12.5664 * FracSigned(across) / len) * min(f.gust.x, 5);
+          const float wobble = sin(6.2832 * FracSigned(across)) * min(f.gust.x, 5);
           const float2 run = f.pulse.x * t;
           const float2 phase = (run - f.gust.x * 0.25 - along - wobble) / max(cycle * f.pulse.x, 0.001);
           const float2 fr = phase - floor(phase);
@@ -83,27 +86,35 @@ void ForceDisplacements(uint instance, float3 pivot, float2 t, out float3 acc_cu
 // Bend around the pivot: rotate by log2(|disp| + 1) * k about the axis perpendicular to the instance's up and the
 // displacement, blended per vertex by `weight`.
 float3 Bend(float3 base_pos, float3 pivot, float3 up, float3 disp, float bend_scale, float weight) {
-  const float len = sqrt(dot(disp, disp));
-  if (len < 0.00011) return base_pos;
-  const float3 axis = normalize(cross(up, disp * rsqrt(dot(disp, disp))));
+  const float len2 = dot(disp, disp);
+  if (len2 < 0.00011 * 0.00011) return base_pos;
+  const float inv_len = rsqrt(len2);
+  const float len = len2 * inv_len;
+  const float3 axis = normalize(cross(up, disp * inv_len));
   const float angle = log2(len + 1) * bend_scale;
   const float3 center = dot(axis, base_pos - pivot) * axis + pivot;
   const float3 radial = base_pos - center;
-  const float3 bent = center + cos(angle) * radial + sin(angle) * cross(axis, radial);
+  float sa, ca;
+  sincos(angle, sa, ca);
+  const float3 bent = center + ca * radial + sa * cross(axis, radial);
   return base_pos + (bent - base_pos) * weight;
 }
 
 // The inverse of Bend: the unbent position of a bent one. The bend keeps the component along the axis and, in the
 // plane across it, maps r to a*r + b*(axis x r) with a = 1 - w + w*cos(angle), b = w*sin(angle), a scaled rotation.
 float3 Unbend(float3 bent_pos, float3 pivot, float3 up, float3 disp, float bend_scale, float weight) {
-  const float len = sqrt(dot(disp, disp));
-  if (len < 0.00011) return bent_pos;
-  const float3 axis = normalize(cross(up, disp * rsqrt(dot(disp, disp))));
+  const float len2 = dot(disp, disp);
+  if (len2 < 0.00011 * 0.00011) return bent_pos;
+  const float inv_len = rsqrt(len2);
+  const float len = len2 * inv_len;
+  const float3 axis = normalize(cross(up, disp * inv_len));
   const float angle = log2(len + 1) * bend_scale;
   const float3 center = dot(axis, bent_pos - pivot) * axis + pivot;
   const float3 radial = bent_pos - center;
-  const float a = 1 - weight + weight * cos(angle), b = weight * sin(angle);
-  return center + (a * radial - b * cross(axis, radial)) / (a * a + b * b);
+  float sa, ca;
+  sincos(angle, sa, ca);
+  const float a = 1 - weight + weight * ca, b = weight * sa;
+  return center + (a * radial - b * cross(axis, radial)) * rcp(a * a + b * b);
 }
 
 float4 Clip(float3 world, uint camera, uint vp) {

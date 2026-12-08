@@ -122,9 +122,9 @@ float3 WorldPosition(Input input, float t, float3 camera) {
 }
 
 // Current and previous world positions of the vertex, sharing everything that does not depend on time or camera.
-void FusedPoses(Input input, float time, float dt, out float3 cur, out float3 prev) {
+void FusedPoses(Input input, uint indirect, float time, float dt, out float3 cur, out float3 prev) {
   const uint inst = input.instance;
-  const int base = (int)(asint(g_Instance[IndirectInstance(input) * 13 + 4].x) + (int)input.normal.w) * 3;
+  const int base = (int)(asint(g_Instance[indirect * 13 + 4].x) + (int)input.normal.w) * 3;
   const float4 p = float4(input.position, 1);
   const float3 world = float3(dot(g_ObjMatrix[base], p), dot(g_ObjMatrix[base + 1], p), dot(g_ObjMatrix[base + 2], p));
 #ifdef STATIC
@@ -138,7 +138,6 @@ void FusedPoses(Input input, float time, float dt, out float3 cur, out float3 pr
   const float4 q = float4(input.texcoord3.xyz, 1);
 #endif
   const float3 pivot = float3(dot(r0, q), dot(r1, q), dot(r2, q));
-  const float3 up = normalize(float3(r0.y, r1.y, r2.y));
 #ifdef LOD1
   const float4 m = g_Mtd[10];
   const float keep = 1 - m.z, range = 1 / m.x;
@@ -146,15 +145,26 @@ void FusedPoses(Input input, float time, float dt, out float3 cur, out float3 pr
   const float fade_prev = saturate((length(g_Scene[kPrevCameraPos].xyz - world) - m.y) * range);
   const float3 base_cur = world + fade_cur * (pivot - world) * keep;
   const float3 base_prev = world + fade_prev * (pivot - world) * keep;
+  const float weight = saturate(world.y - pivot.y);
+  if (weight <= 0.0f) {
+    cur = base_cur;
+    prev = base_prev;
+    return;
+  }
   const float t = time + m.w * input.texcoord1.x;
   const float bend_scale = g_Mtd[11].x;
-  const float weight = saturate(world.y - pivot.y);
 #else
+  const float weight = 1 - input.texcoord2.z;
+  if (weight <= 0.0f) {
+    cur = world;
+    prev = world;
+    return;
+  }
   const float3 base_cur = world, base_prev = world;
   const float t = time + g_Mtd[10].PHASE_COMP * input.texcoord1.x;
   const float bend_scale = g_Mtd[10].BEND_COMP;
-  const float weight = 1 - input.texcoord2.z;
 #endif
+  const float3 up = normalize(float3(r0.y, r1.y, r2.y));
   float3 disp_cur, disp_prev;
   ForceDisplacements(inst, pivot, float2(t, t - dt), disp_cur, disp_prev);
   cur = Bend(base_cur, pivot, up, disp_cur, bend_scale, weight);
@@ -168,13 +178,14 @@ static const float kZScale = 1.0001;
 
 Vertex VSMain(Input input) {
   const float time = g_Frame[27].x, dt = g_Frame[27].z;
+  const uint indirect = IndirectInstance(input);
   Vertex v;
 #ifdef UNFUSED
   v.world = WorldPosition(input, time, g_Scene[kCameraPos].xyz);
   const float3 prev_world = WorldPosition(input, time - dt, g_Scene[kPrevCameraPos].xyz);
 #else
   float3 prev_world;
-  FusedPoses(input, time, dt, v.world, prev_world);
+  FusedPoses(input, indirect, time, dt, v.world, prev_world);
 #endif
   v.cur = Clip(v.world, kCameraPos, kViewProj);
   v.prev = Clip(prev_world, kPrevCameraPos, kPrevViewProj);
@@ -184,7 +195,7 @@ Vertex VSMain(Input input) {
   const float2 encode = g_Scene[kVelocityEncode].xy;
   v.encode = float3(float2(0.5 * size.x / size.y, -0.5) * encode.x, encode.y);
   v.uv = float2(input.texcoord0) * (1.0 / 2048) * g_TexScroll.xy + g_TexScroll.zw;
-  v.instance = IndirectInstance(input);
+  v.instance = indirect;
   return v;
 }
 
@@ -200,9 +211,10 @@ Output PSMain(Vertex v) {
 #if ALPHA_TEST
   if (AlphaDiscarded(v.uv, v.world, v.position.xy, v.instance)) discard;
 #endif
-  const float2 delta = v.cur.xy / v.cur.w - v.prev.xy / v.prev.w;
+  const float inv_cur_w = rcp(v.cur.w);
+  const float2 delta = v.cur.xy * inv_cur_w - v.prev.xy * rcp(v.prev.w);
   Output o;
   o.velocity = delta * v.encode.xy + v.encode.z;
-  o.depth = v.cur.z / v.cur.w;
+  o.depth = v.cur.z * inv_cur_w;
   return o;
 }

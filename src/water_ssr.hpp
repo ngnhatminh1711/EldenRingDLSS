@@ -18,6 +18,8 @@
 
 namespace erdlss {
 
+class SharedSrvRing;
+
 class WaterSsr {
  public:
   static constexpr uint32_t kMips = 6;  // the reflection's mip chain (GXSsrTexDownScale, GXSsrTexBlur2)
@@ -25,13 +27,15 @@ class WaterSsr {
   // The engine's reflection texture (g_RLRTexture) and the blur's intermediate texture.
   enum class Target { kReflection, kBlur };
 
-  bool Init(ID3D12Device* device);
+  bool Init(ID3D12Device* device, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();
 
   // Sizes the textures for the engine's half-size targets (`engine_width` x `engine_height`) and the scene's share of
   // them (`share_x`, `share_y`, the screen percentages). False when the share is (nearly) whole or the textures cannot
   // be made. Call once per frame, before the other calls.
   bool Prepare(uint32_t engine_width, uint32_t engine_height, float share_x, float share_y, uint64_t frame);
+  // Retires the textures when SSR is not wanted and frees retired textures once past kRetireFrames.
+  void Trim(uint64_t frame, bool keep);
 
   // At the engine's GXSsrConvertDepth: writes the linear depth and the depth buffer from the full-size depth `depth`
   // (R32G8X24 or R32, readable by pixel shaders, the scene in its top-left share) and clears the reflection's top mip,
@@ -44,6 +48,8 @@ class WaterSsr {
   // changed.
   void BeginWater(ID3D12GraphicsCommandList* cmd, float min_depth, float max_depth);
   void EndWater(ID3D12GraphicsCommandList* cmd);
+  // Transitions the reflection's top mip back to shader-resource if water draws left it in RENDER_TARGET.
+  void FlushWater(ID3D12GraphicsCommandList* cmd);
 
   // Around a downscale or blur draw into `mip` of `target` (the engine's mip numbers): that mip as the target, the
   // viewport and scissor on all of it. False for a mip this class has no texture for (the blur texture has no top
@@ -89,15 +95,17 @@ class WaterSsr {
 
   static constexpr uint32_t kSlots = 8;  // shader-visible ring for the depth pass's source
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
   ID3D12RootSignature* rs_ = nullptr;
   ID3D12PipelineState* pso_ = nullptr;
-  ID3D12DescriptorHeap* srv_ring_ = nullptr;   // shader visible
+  ID3D12DescriptorHeap* srv_ring_ = nullptr;   // shader visible (fallback when shared_ring_ is null)
   ID3D12DescriptorHeap* srv_heap_ = nullptr;   // CPU only: reflection, blur, linear depth
   ID3D12DescriptorHeap* rtv_heap_ = nullptr;   // reflection mips 0-5, blur levels 0-4, linear depth
   ID3D12DescriptorHeap* dsv_heap_ = nullptr;
   uint32_t srv_increment_ = 0, rtv_increment_ = 0, dsv_increment_ = 0;
   uint32_t next_ = 0;
   Set set_;
+  bool reflection_mip0_rt_ = false;
   std::vector<Retired> retired_;
   uint32_t engine_width_ = 0, engine_height_ = 0;
   uint32_t width_ = 0, height_ = 0;

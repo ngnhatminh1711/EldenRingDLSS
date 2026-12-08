@@ -9,9 +9,13 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace erdlss {
+
+class SharedSrvRing;
 
 struct GuideInputs {
   // The G-buffer as GXLightAcc_DDirLightShadowed1 binds it (pixel shader readable at that point).
@@ -26,11 +30,14 @@ struct GuideInputs {
 
 class RrGuides {
  public:
-  bool Init(ID3D12Device* device);
+  bool Init(ID3D12Device* device, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();
   // Draws the guides into the top-left `in.width` x `in.height` of `out_width` x `out_height` textures; they stay in
   // NON_PIXEL_SHADER_RESOURCE between uses (what NGX reads).
-  bool Run(ID3D12GraphicsCommandList* cmd, const GuideInputs& in, uint32_t out_width, uint32_t out_height);
+  bool Run(ID3D12GraphicsCommandList* cmd, const GuideInputs& in, uint32_t out_width, uint32_t out_height,
+           uint64_t frame = 0);
+  // Retires the guide buffers when Ray Reconstruction is off and frees deferred resources once past 8 frames.
+  void Trim(uint64_t frame, bool keep);
   ID3D12Resource* normal_roughness() const { return targets_[0]; }
   ID3D12Resource* diffuse_albedo() const { return targets_[1]; }
   ID3D12Resource* specular_albedo() const { return targets_[2]; }
@@ -38,10 +45,16 @@ class RrGuides {
   const std::string& status() const { return status_; }
 
  private:
-  bool EnsureTargets(uint32_t width, uint32_t height);
+  bool EnsureTargets(uint32_t width, uint32_t height, uint64_t frame);
 
+  struct Retired {
+    ID3D12Resource* res;
+    uint64_t frame;
+  };
   static constexpr uint32_t kSlots = 64;  // descriptor ring: 4 SRVs per run
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
+  std::mutex targets_mutex_;
   ID3D12RootSignature* rs_ = nullptr;
   ID3D12PipelineState* pso_ = nullptr;
   ID3D12DescriptorHeap* srv_heap_ = nullptr;
@@ -49,6 +62,7 @@ class RrGuides {
   uint32_t srv_increment_ = 0, rtv_increment_ = 0;
   uint32_t next_ = 0;
   ID3D12Resource* targets_[3] = {};  // R16G16B16A16_FLOAT, R8G8B8A8_UNORM, R8G8B8A8_UNORM
+  std::vector<Retired> retired_;
   uint32_t width_ = 0, height_ = 0;
   std::string status_ = "not initialized";
 };

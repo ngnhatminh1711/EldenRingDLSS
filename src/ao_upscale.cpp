@@ -11,8 +11,9 @@
 
 namespace erdlss {
 
-bool AoUpscale::Init(ID3D12Device* device) {
+bool AoUpscale::Init(ID3D12Device* device, SharedSrvRing* shared_ring) {
   device_ = device;
+  shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   const D3D12_DESCRIPTOR_RANGE srv = Range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0);
   D3D12_ROOT_PARAMETER params[2] = {};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -45,9 +46,10 @@ bool AoUpscale::Init(ID3D12Device* device) {
                                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_full = pso;
   pso_full.PS = {kAoUpscalePsFull, sizeof(kAoUpscalePsFull)};
+  const bool heap_ok =
+      shared_ring_ != nullptr || SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&heap_)));
   if (rs_ == nullptr || FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_))) ||
-      FAILED(device->CreateGraphicsPipelineState(&pso_full, IID_PPV_ARGS(&pso_full_))) ||
-      FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&heap_)))) {
+      FAILED(device->CreateGraphicsPipelineState(&pso_full, IID_PPV_ARGS(&pso_full_))) || !heap_ok) {
     status_ = "root signature, pipeline or descriptor heap creation failed";
     Shutdown();
     return false;
@@ -62,49 +64,71 @@ void AoUpscale::Shutdown() {
   Release(pso_full_);
   Release(heap_);
   Release(rs_);
+  shared_ring_ = nullptr;
   device_ = nullptr;
 }
 
 bool AoUpscale::Run(ID3D12GraphicsCommandList* cmd, const AoUpscaleInputs& in) {
   const bool full = in.full != nullptr;
-  if (pso_ == nullptr || in.depth == nullptr || (in.src == nullptr && !full) || in.target.ptr == 0 ||
+  if (pso_ == nullptr || (!full && (in.depth == nullptr || in.src == nullptr)) || in.target.ptr == 0 ||
       in.viewport.Width <= 0 || in.viewport.Height <= 0)
     return false;
-  const uint32_t base = (next_++ % kSlots) * 2;
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
-  cpu.ptr += static_cast<SIZE_T>(base) * increment_;
-  D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap_->GetGPUDescriptorHandleForHeapStart();
-  gpu.ptr += static_cast<UINT64>(base) * increment_;
+  SharedSrvRing::Allocation alloc;
+  if (shared_ring_ != nullptr) {
+    alloc = shared_ring_->Allocate(2);
+  } else {
+    const uint32_t base = (next_++ % kSlots) * 2;
+    alloc.heap = heap_;
+    alloc.increment = increment_;
+    alloc.cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+    alloc.cpu.ptr += static_cast<SIZE_T>(base) * increment_;
+    alloc.gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+    alloc.gpu.ptr += static_cast<UINT64>(base) * increment_;
+  }
+  if (alloc.heap == nullptr) return false;
   D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
   sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   sv.Texture2D.MipLevels = 1;
-  sv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-  device_->CreateShaderResourceView(in.depth, &sv, cpu);
-  D3D12_CPU_DESCRIPTOR_HANDLE second = cpu;
-  second.ptr += increment_;
+  if (!full) {
+    sv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    device_->CreateShaderResourceView(in.depth, &sv, alloc.cpu);
+  }
+  D3D12_CPU_DESCRIPTOR_HANDLE second = alloc.cpu;
+  second.ptr += alloc.increment;
   sv.Format = full ? in.full_format : DXGI_FORMAT_R8G8B8A8_UNORM;
   device_->CreateShaderResourceView(full ? in.full : in.src, &sv, second);
 
   cmd->OMSetRenderTargets(1, &in.target, FALSE, nullptr);
-  cmd->SetDescriptorHeaps(1, &heap_);
+  cmd->SetDescriptorHeaps(1, &alloc.heap);
   cmd->SetGraphicsRootSignature(rs_);
   cmd->SetPipelineState(full ? pso_full_ : pso_);
-  cmd->SetGraphicsRootDescriptorTable(0, gpu);
-  struct {
-    float depth_param[4];
-    float screen[4];
-    float percentage[2];
-    float inv_viewport[2];
-    uint32_t frame;
-  } constants = {};
-  for (int i = 0; i < 4; ++i) constants.depth_param[i] = in.depth_param[i], constants.screen[i] = in.screen[i];
-  constants.percentage[0] = in.percentage[0];
-  constants.percentage[1] = in.percentage[1];
-  constants.inv_viewport[0] = 1.0f / in.viewport.Width;
-  constants.inv_viewport[1] = 1.0f / in.viewport.Height;
-  constants.frame = in.frame;
-  cmd->SetGraphicsRoot32BitConstants(1, 13, &constants, 0);
+  cmd->SetGraphicsRootDescriptorTable(0, alloc.gpu);
+  if (!full) {
+    auto pcg = [](uint32_t v) -> uint32_t {
+      const uint32_t state = v * 747796405u + 2891336453u;
+      const uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+      return (word >> 22u) ^ word;
+    };
+    struct {
+      float depth_param[4];
+      float screen[4];
+      float percentage[2];
+      float inv_viewport[2];
+      uint32_t frame_hash;
+    } constants = {};
+    constants.depth_param[0] = in.depth_param[0];
+    constants.depth_param[1] = in.depth_param[1] != 0.0f ? -1.0f / in.depth_param[1] : 0.0f;
+    constants.depth_param[2] = in.depth_param[2];
+    constants.depth_param[3] = in.depth_param[3];
+    for (int i = 0; i < 4; ++i) constants.screen[i] = in.screen[i];
+    constants.percentage[0] = in.percentage[0];
+    constants.percentage[1] = in.percentage[1];
+    constants.inv_viewport[0] = 1.0f / in.viewport.Width;
+    constants.inv_viewport[1] = 1.0f / in.viewport.Height;
+    constants.frame_hash = pcg(in.frame);
+    cmd->SetGraphicsRoot32BitConstants(1, 13, &constants, 0);
+  }
   const D3D12_RECT scissor = {static_cast<LONG>(in.viewport.TopLeftX), static_cast<LONG>(in.viewport.TopLeftY),
                               static_cast<LONG>(in.viewport.TopLeftX + in.viewport.Width),
                               static_cast<LONG>(in.viewport.TopLeftY + in.viewport.Height)};

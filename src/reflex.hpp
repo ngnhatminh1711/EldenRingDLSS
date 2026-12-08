@@ -46,10 +46,14 @@ class Reflex {
   std::string Timeline();
 
  private:
-  bool active() const { return device_ != nullptr && (enabled_.load() || markers_.load()); }
+  bool active() const {
+    return device_.load(std::memory_order_relaxed) != nullptr &&
+           (enabled_.load(std::memory_order_relaxed) || markers_.load(std::memory_order_relaxed));
+  }
   void Marker(int type);
 
   std::atomic<ID3D12Device*> device_{nullptr};  // set by Init, on another thread than the presents
+  int64_t qpc_freq_ = 1;
   std::string status_ = "off";
   std::atomic<bool> enabled_{false};
   std::atomic<uint64_t> frame_{1};

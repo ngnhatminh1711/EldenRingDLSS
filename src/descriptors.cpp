@@ -2,6 +2,11 @@
 
 #include "descriptors.hpp"
 
+#include <d3d12.h>
+
+#include <algorithm>
+#include <cstring>
+
 using namespace reshade::api;
 
 namespace erdlss {
@@ -42,13 +47,14 @@ void Descriptors::UnregisterEvents() {
   reshade::unregister_event<reshade::addon_event::update_descriptor_tables>(OnUpdateDescriptorTables);
 }
 
-bool Descriptors::Find(device* device, pipeline_layout layout, const std::vector<descriptor_table>& tables,
+bool Descriptors::Find(device* device, pipeline_layout layout, const descriptor_table* tables, size_t table_count,
                        shader_stage stage, RegisterKind kind, uint32_t reg, uint32_t space, descriptor_heap* heap,
                        uint32_t* offset) const {
   const auto it = layouts_.find(layout.handle);
   if (it == layouts_.end()) return false;
   const std::vector<Param>& params = it->second;
-  for (size_t index = 0; index < params.size() && index < tables.size(); ++index) {
+  const size_t limit = (std::min)(params.size(), table_count);
+  for (size_t index = 0; index < limit; ++index) {
     if (tables[index] == 0) continue;
     const Param& param = params[index];
     if (param.type != pipeline_layout_param_type::descriptor_table &&
@@ -66,10 +72,61 @@ bool Descriptors::Find(device* device, pipeline_layout layout, const std::vector
   return false;
 }
 
-resource_view Descriptors::View(descriptor_heap heap, uint32_t offset) const {
+const Descriptors::HeapData* Descriptors::FindHeap(descriptor_heap heap) const {
   const auto it = heaps_.find(heap.handle);
-  if (it == heaps_.end() || offset >= it->second.descriptors.size()) return {0};
-  const Descriptor& d = it->second.descriptors[offset];
+  return it != heaps_.end() ? it->second : nullptr;
+}
+
+Descriptors::HeapData* Descriptors::GetOrCreateHeap(device* dev, descriptor_heap heap) {
+  if (heap.handle == 0) return nullptr;
+  if (const auto it = heaps_.find(heap.handle); it != heaps_.end()) return it->second;
+  std::lock_guard lock(heaps_mutex_);
+  if (const auto it = heaps_.find(heap.handle); it != heaps_.end()) return it->second;
+  auto data = std::make_unique<HeapData>();
+  if (dev != nullptr && dev->get_api() == device_api::d3d12) {
+    auto* const d3d_heap = reinterpret_cast<ID3D12DescriptorHeap*>(heap.handle);
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = d3d_heap->GetDesc();
+    if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && desc.NumDescriptors > 0) {
+      const uint32_t chunks =
+          (std::min)(kMaxChunks, (desc.NumDescriptors + kChunkSize - 1) >> kChunkShift);
+      data->chunks = std::make_unique<std::atomic<Descriptor*>[]>(chunks);
+      for (uint32_t c = 0; c < chunks; ++c) data->chunks[c].store(nullptr, std::memory_order_relaxed);
+      data->num_chunks = chunks;
+      data->size = (std::min)(desc.NumDescriptors, chunks << kChunkShift);
+    }
+  }
+  HeapData* const ptr = data.get();
+  heaps_storage_.push_back(std::move(data));
+  heaps_.insert({heap.handle, ptr});
+  return ptr;
+}
+
+Descriptors::Descriptor* Descriptors::GetOrCreateChunk(HeapData* hd, uint32_t chunk_index) {
+  if (hd == nullptr || chunk_index >= hd->num_chunks) return nullptr;
+  Descriptor* chunk = hd->chunks[chunk_index].load(std::memory_order_acquire);
+  if (chunk != nullptr) return chunk;
+  std::lock_guard lock(hd->alloc_mutex);
+  chunk = hd->chunks[chunk_index].load(std::memory_order_relaxed);
+  if (chunk != nullptr) return chunk;
+  auto storage = std::make_unique<Descriptor[]>(kChunkSize);
+  std::memset(storage.get(), 0, static_cast<size_t>(kChunkSize) * sizeof(Descriptor));
+  chunk = storage.get();
+  hd->chunk_storage.push_back(std::move(storage));
+  hd->chunks[chunk_index].store(chunk, std::memory_order_release);
+  return chunk;
+}
+
+const Descriptors::Descriptor* Descriptors::FindChunk(const HeapData* hd, uint32_t chunk_index) {
+  if (hd == nullptr || chunk_index >= hd->num_chunks) return nullptr;
+  return hd->chunks[chunk_index].load(std::memory_order_acquire);
+}
+
+resource_view Descriptors::View(descriptor_heap heap, uint32_t offset) const {
+  const HeapData* const hd = FindHeap(heap);
+  if (hd == nullptr || offset >= hd->size) return {0};
+  const Descriptor* const chunk = FindChunk(hd, offset >> kChunkShift);
+  if (chunk == nullptr) return {0};
+  const Descriptor& d = chunk[offset & (kChunkSize - 1)];
   return Matches(RegisterKind::kShaderResource, d.type) || Matches(RegisterKind::kUnorderedAccess, d.type) ||
                  d.type == descriptor_type::sampler_with_resource_view
              ? d.view
@@ -77,9 +134,11 @@ resource_view Descriptors::View(descriptor_heap heap, uint32_t offset) const {
 }
 
 buffer_range Descriptors::Buffer(descriptor_heap heap, uint32_t offset) const {
-  const auto it = heaps_.find(heap.handle);
-  if (it == heaps_.end() || offset >= it->second.descriptors.size()) return {};
-  const Descriptor& d = it->second.descriptors[offset];
+  const HeapData* const hd = FindHeap(heap);
+  if (hd == nullptr || offset >= hd->size) return {};
+  const Descriptor* const chunk = FindChunk(hd, offset >> kChunkShift);
+  if (chunk == nullptr) return {};
+  const Descriptor& d = chunk[offset & (kChunkSize - 1)];
   return d.type == descriptor_type::constant_buffer || d.type == descriptor_type::shader_storage_buffer
              ? d.buffer
              : buffer_range{};
@@ -196,19 +255,71 @@ void Descriptors::OnDestroyPipelineLayout(device* device, pipeline_layout layout
 bool Descriptors::OnCopyDescriptorTables(device* device, uint32_t count, const descriptor_table_copy* copies) {
   auto* self = device->get_private_data<Descriptors>();
   if (self == nullptr) return false;
+  uint64_t cached_src_handle = 0, cached_dst_handle = 0;
+  HeapData *cached_src = nullptr, *cached_dst = nullptr;
   for (uint32_t i = 0; i < count; ++i) {
     const descriptor_table_copy& copy = copies[i];
+    if (copy.count == 0) continue;
     descriptor_heap src_heap, dst_heap;
     uint32_t src_offset = 0, dst_offset = 0;
     device->get_descriptor_heap_offset(copy.source_table, copy.source_binding, copy.source_array_offset, &src_heap,
                                        &src_offset);
     device->get_descriptor_heap_offset(copy.dest_table, copy.dest_binding, copy.dest_array_offset, &dst_heap,
                                        &dst_offset);
-    HeapData& src = self->heaps_[src_heap.handle];
-    HeapData& dst = self->heaps_[dst_heap.handle];
-    if (src_offset + copy.count > src.descriptors.size()) src.descriptors.grow_to_at_least(src_offset + copy.count);
-    if (dst_offset + copy.count > dst.descriptors.size()) dst.descriptors.grow_to_at_least(dst_offset + copy.count);
-    for (uint32_t k = 0; k < copy.count; ++k) dst.descriptors[dst_offset + k] = src.descriptors[src_offset + k];
+    if (src_heap.handle != cached_src_handle) {
+      cached_src_handle = src_heap.handle;
+      cached_src = self->GetOrCreateHeap(device, src_heap);
+    }
+    if (dst_heap.handle != cached_dst_handle) {
+      cached_dst_handle = dst_heap.handle;
+      cached_dst = self->GetOrCreateHeap(device, dst_heap);
+    }
+    if (cached_src == nullptr || cached_dst == nullptr || cached_src->num_chunks == 0 || cached_dst->num_chunks == 0)
+      continue;
+    if (src_offset >= cached_src->size || dst_offset >= cached_dst->size) continue;
+    uint32_t remaining = (std::min)({copy.count, cached_src->size - src_offset, cached_dst->size - dst_offset});
+    if (remaining == 0) continue;
+    const bool backward = cached_src == cached_dst && dst_offset > src_offset && dst_offset < src_offset + remaining;
+    if (!backward) {
+      uint32_t s = src_offset, d = dst_offset;
+      while (remaining > 0) {
+        const uint32_t s_in = s & (kChunkSize - 1);
+        const uint32_t d_in = d & (kChunkSize - 1);
+        const uint32_t step = (std::min)({remaining, kChunkSize - s_in, kChunkSize - d_in});
+        const Descriptor* const src_chunk = FindChunk(cached_src, s >> kChunkShift);
+        if (src_chunk == nullptr) {
+          if (Descriptor* const dst_chunk = cached_dst->chunks[d >> kChunkShift].load(std::memory_order_acquire))
+            std::memset(dst_chunk + d_in, 0, static_cast<size_t>(step) * sizeof(Descriptor));
+        } else if (Descriptor* const dst_chunk = GetOrCreateChunk(cached_dst, d >> kChunkShift)) {
+          if (src_chunk == dst_chunk)
+            std::memmove(dst_chunk + d_in, src_chunk + s_in, static_cast<size_t>(step) * sizeof(Descriptor));
+          else
+            std::memcpy(dst_chunk + d_in, src_chunk + s_in, static_cast<size_t>(step) * sizeof(Descriptor));
+        }
+        s += step;
+        d += step;
+        remaining -= step;
+      }
+    } else {
+      uint32_t s_end = src_offset + remaining, d_end = dst_offset + remaining;
+      while (remaining > 0) {
+        const uint32_t s_in_end = ((s_end - 1) & (kChunkSize - 1)) + 1;
+        const uint32_t d_in_end = ((d_end - 1) & (kChunkSize - 1)) + 1;
+        const uint32_t step = (std::min)({remaining, s_in_end, d_in_end});
+        const uint32_t s = s_end - step, d = d_end - step;
+        const uint32_t s_in = s & (kChunkSize - 1), d_in = d & (kChunkSize - 1);
+        const Descriptor* const src_chunk = FindChunk(cached_src, s >> kChunkShift);
+        if (src_chunk == nullptr) {
+          if (Descriptor* const dst_chunk = cached_dst->chunks[d >> kChunkShift].load(std::memory_order_acquire))
+            std::memset(dst_chunk + d_in, 0, static_cast<size_t>(step) * sizeof(Descriptor));
+        } else if (Descriptor* const dst_chunk = GetOrCreateChunk(cached_dst, d >> kChunkShift)) {
+          std::memmove(dst_chunk + d_in, src_chunk + s_in, static_cast<size_t>(step) * sizeof(Descriptor));
+        }
+        s_end = s;
+        d_end = d;
+        remaining -= step;
+      }
+    }
   }
   return false;
 }
@@ -216,34 +327,63 @@ bool Descriptors::OnCopyDescriptorTables(device* device, uint32_t count, const d
 bool Descriptors::OnUpdateDescriptorTables(device* device, uint32_t count, const descriptor_table_update* updates) {
   auto* self = device->get_private_data<Descriptors>();
   if (self == nullptr) return false;
+  uint64_t cached_handle = 0;
+  HeapData* cached_heap = nullptr;
   for (uint32_t i = 0; i < count; ++i) {
     const descriptor_table_update& update = updates[i];
+    if (update.count == 0 || update.type == descriptor_type::sampler) continue;
     descriptor_heap heap;
     uint32_t offset = 0;
     device->get_descriptor_heap_offset(update.table, update.binding, update.array_offset, &heap, &offset);
-    HeapData& data = self->heaps_[heap.handle];
-    if (offset + update.count > data.descriptors.size()) data.descriptors.grow_to_at_least(offset + update.count);
-    for (uint32_t k = 0; k < update.count; ++k) {
-      Descriptor& d = data.descriptors[offset + k];
-      d.type = update.type;
+    if (heap.handle != cached_handle) {
+      cached_handle = heap.handle;
+      cached_heap = self->GetOrCreateHeap(device, heap);
+    }
+    if (cached_heap == nullptr || cached_heap->num_chunks == 0 || offset >= cached_heap->size) continue;
+    uint32_t remaining = (std::min)(update.count, cached_heap->size - offset);
+    uint32_t written = 0;
+    while (remaining > 0) {
+      const uint32_t pos = offset + written;
+      const uint32_t in_chunk = pos & (kChunkSize - 1);
+      const uint32_t n = (std::min)(remaining, kChunkSize - in_chunk);
+      Descriptor* const dst = GetOrCreateChunk(cached_heap, pos >> kChunkShift);
+      if (dst == nullptr) break;
+      Descriptor* const out = dst + in_chunk;
       switch (update.type) {
-        case descriptor_type::sampler_with_resource_view:
-          d.view = static_cast<const sampler_with_resource_view*>(update.descriptors)[k].view;
+        case descriptor_type::sampler_with_resource_view: {
+          const auto* const src = static_cast<const sampler_with_resource_view*>(update.descriptors) + written;
+          for (uint32_t k = 0; k < n; ++k) {
+            out[k].type = update.type;
+            out[k].view = src[k].view;
+          }
           break;
+        }
         case descriptor_type::shader_resource_view:
         case descriptor_type::unordered_access_view:
         case descriptor_type::buffer_shader_resource_view:
         case descriptor_type::buffer_unordered_access_view:
-        case descriptor_type::acceleration_structure:
-          d.view = static_cast<const resource_view*>(update.descriptors)[k];
+        case descriptor_type::acceleration_structure: {
+          const auto* const src = static_cast<const resource_view*>(update.descriptors) + written;
+          for (uint32_t k = 0; k < n; ++k) {
+            out[k].type = update.type;
+            out[k].view = src[k];
+          }
           break;
+        }
         case descriptor_type::constant_buffer:
-        case descriptor_type::shader_storage_buffer:
-          d.buffer = static_cast<const buffer_range*>(update.descriptors)[k];
+        case descriptor_type::shader_storage_buffer: {
+          const auto* const src = static_cast<const buffer_range*>(update.descriptors) + written;
+          for (uint32_t k = 0; k < n; ++k) {
+            out[k].type = update.type;
+            out[k].buffer = src[k];
+          }
           break;
+        }
         default:
           break;
       }
+      written += n;
+      remaining -= n;
     }
   }
   return false;

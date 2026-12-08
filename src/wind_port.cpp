@@ -36,8 +36,9 @@ constexpr D3D12_RESOURCE_STATES kShaderResource =
 
 }  // namespace
 
-bool WindPort::Init(ID3D12Device* device, uint32_t width, uint32_t height) {
+bool WindPort::Init(ID3D12Device* device, uint32_t width, uint32_t height, SharedSrvRing* shared_ring) {
   device_ = device;
+  shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   width_ = width;
   height_ = height;
   velocity_ = CreateRenderTarget(device, width, height, DXGI_FORMAT_R16G16_FLOAT);
@@ -52,8 +53,10 @@ bool WindPort::Init(ID3D12Device* device, uint32_t width, uint32_t height) {
   D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 + kMergeSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
                                      0};
   if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtv_heap_)))) return false;
-  heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * kMergeSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-  if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_)))) return false;
+  if (shared_ring_ == nullptr) {
+    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * kMergeSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_)))) return false;
+  }
   rtv_increment_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   srv_increment_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
@@ -116,6 +119,8 @@ void WindPort::Shutdown() {
   Release(rtv_heap_);
   Release(velocity_);
   Release(depth_);
+  shared_ring_ = nullptr;
+  frame_draws_.store(0, std::memory_order_relaxed);
   device_ = nullptr;
   status_ = "off";
 }
@@ -180,7 +185,8 @@ bool WindPort::AddPipeline(uint64_t pipeline, const std::string& name, Variant v
                                           alpha_ps,     {kWindPortPsDiscard, sizeof(kWindPortPsDiscard)},
                                           {nullptr, 0}, {kWindPortPs, sizeof(kWindPortPs)}};
   Pipelines psos;
-  for (int i = 0; i < 6; ++i) {
+  const int pso_count = cost_mode_.load(std::memory_order_relaxed) == 0 ? 1 : 6;
+  for (int i = 0; i < pso_count; ++i) {
     d.VS = vs[i < 3 ? i : 0];
     d.PS = pixel[i];
     if (FAILED(device_->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&psos.pso[i])))) {
@@ -310,6 +316,7 @@ bool WindPort::RecordReplacedDraw(ID3D12GraphicsCommandList* cmd, uint64_t pipel
   cmd->OMSetRenderTargets(2, &targets, TRUE, &dsv);
   cmd->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
   ++replaced_;
+  frame_draws_.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -352,15 +359,24 @@ WindPort::Drawn WindPort::RecordDraw(ID3D12GraphicsCommandList* cmd, uint64_t pi
   const int mode = cost_mode_.load();
   if (mode == 4) return Drawn::kGameOnly;
   static const int kPso[8] = {0, 1, 2, 0, 0, 3, 4, 5};  // cost mode -> pipeline
-  cmd->SetPipelineState(psos.pso[kPso[mode >= 0 && mode < 8 ? mode : 0]]);
+  ID3D12PipelineState* target_pso = psos.pso[kPso[mode >= 0 && mode < 8 ? mode : 0]];
+  if (target_pso == nullptr) target_pso = psos.pso[0];
+  cmd->SetPipelineState(target_pso);
   const D3D12_CPU_DESCRIPTOR_HANDLE targets = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   cmd->OMSetRenderTargets(2, &targets, TRUE, &dsv);
-  if (mode != 3) cmd->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+  if (mode != 3) {
+    cmd->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+    frame_draws_.fetch_add(1, std::memory_order_relaxed);
+  }
   ++draws_;
   return Drawn::kWithVelocity;
 }
 
-bool WindPort::Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth) {
+bool WindPort::Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth, uint32_t width,
+                     uint32_t height, bool* ran) {
+  if (ran != nullptr) *ran = false;
+  const uint32_t debug = merge_debug_.load(std::memory_order_relaxed);
+  if (frame_draws_.exchange(0, std::memory_order_relaxed) == 0 && debug == 0) return true;
   const D3D12_RESOURCE_DESC dd = depth->GetDesc();
   DXGI_FORMAT depth_format;
   if (dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS || dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
@@ -371,22 +387,32 @@ bool WindPort::Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3
     return false;
   const D3D12_RESOURCE_DESC md = motion->GetDesc();
   if (md.Width != width_ || md.Height != height_) return false;
+  if (ran != nullptr) *ran = true;
 
   const uint32_t slot = merge_count_++ % kMergeSlots;
-  D3D12_CPU_DESCRIPTOR_HANDLE srv = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-  srv.ptr += static_cast<SIZE_T>(slot) * 3 * srv_increment_;
+  SharedSrvRing::Allocation alloc;
+  if (shared_ring_ != nullptr) {
+    alloc = shared_ring_->Allocate(3);
+  } else {
+    alloc.heap = srv_heap_;
+    alloc.increment = srv_increment_;
+    alloc.cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    alloc.cpu.ptr += static_cast<SIZE_T>(slot) * 3 * srv_increment_;
+    alloc.gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    alloc.gpu.ptr += static_cast<UINT64>(slot) * 3 * srv_increment_;
+  }
+  if (alloc.heap == nullptr) return false;
+  D3D12_CPU_DESCRIPTOR_HANDLE srv = alloc.cpu;
   device_->CreateShaderResourceView(velocity_, nullptr, srv);
-  srv.ptr += srv_increment_;
+  srv.ptr += alloc.increment;
   device_->CreateShaderResourceView(depth_, nullptr, srv);
-  srv.ptr += srv_increment_;
+  srv.ptr += alloc.increment;
   D3D12_SHADER_RESOURCE_VIEW_DESC scene = {};
   scene.Format = depth_format;
   scene.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   scene.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   scene.Texture2D.MipLevels = 1;
   device_->CreateShaderResourceView(depth, &scene, srv);
-  D3D12_GPU_DESCRIPTOR_HANDLE table = srv_heap_->GetGPUDescriptorHandleForHeapStart();
-  table.ptr += static_cast<UINT64>(slot) * 3 * srv_increment_;
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   rtv.ptr += static_cast<SIZE_T>(2 + slot) * rtv_increment_;
   D3D12_RENDER_TARGET_VIEW_DESC motion_rtv = {};
@@ -394,24 +420,27 @@ bool WindPort::Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3
   motion_rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
   device_->CreateRenderTargetView(motion, &motion_rtv, rtv);
 
+  const uint32_t mw = width > 0 ? (std::min)(width_, width + 4u) : width_;
+  const uint32_t mh = height > 0 ? (std::min)(height_, height + 4u) : height_;
+
   const D3D12_RESOURCE_BARRIER to[] = {
       Transition(velocity_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
       Transition(depth_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
       Transition(motion, kShaderResource, D3D12_RESOURCE_STATE_RENDER_TARGET),
   };
   cmd->ResourceBarrier(3, to);
-  if (merge_.load()) {
-    cmd->SetDescriptorHeaps(1, &srv_heap_);
+  if (merge_.load(std::memory_order_relaxed)) {
+    cmd->SetDescriptorHeaps(1, &alloc.heap);
     cmd->SetGraphicsRootSignature(merge_rs_);
     cmd->SetPipelineState(merge_pso_);
-    cmd->SetGraphicsRootDescriptorTable(0, table);
-    const float tolerance = depth_tolerance_.load();
+    cmd->SetGraphicsRootDescriptorTable(0, alloc.gpu);
+    const float tolerance = depth_tolerance_.load(std::memory_order_relaxed);
     cmd->SetGraphicsRoot32BitConstants(1, 1, &tolerance, 0);
-    cmd->SetGraphicsRoot32BitConstant(1, merge_debug_.load(), 1);
+    cmd->SetGraphicsRoot32BitConstant(1, debug, 1);
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(width_), static_cast<float>(height_), 0, 1};
-    const D3D12_RECT scissor = {0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+    const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(mw), static_cast<float>(mh), 0, 1};
+    const D3D12_RECT scissor = {0, 0, static_cast<LONG>(mw), static_cast<LONG>(mh)};
     cmd->RSSetViewports(1, &viewport);
     cmd->RSSetScissorRects(1, &scissor);
     cmd->DrawInstanced(3, 1, 0, 0);
@@ -422,11 +451,13 @@ bool WindPort::Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3
       Transition(motion, D3D12_RESOURCE_STATE_RENDER_TARGET, kShaderResource),
   };
   cmd->ResourceBarrier(3, back);
+  // Only depth_ needs clearing (wind_merge discards pixels with depth == 0 before ever reading velocity_), and only
+  // over the active render subrect.
   const float zero[4] = {0, 0, 0, 0};
-  D3D12_CPU_DESCRIPTOR_HANDLE side = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
-  cmd->ClearRenderTargetView(side, zero, 0, nullptr);
-  side.ptr += rtv_increment_;
-  cmd->ClearRenderTargetView(side, zero, 0, nullptr);
+  D3D12_CPU_DESCRIPTOR_HANDLE depth_rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+  depth_rtv.ptr += rtv_increment_;
+  const D3D12_RECT clear_rect = {0, 0, static_cast<LONG>(mw), static_cast<LONG>(mh)};
+  cmd->ClearRenderTargetView(depth_rtv, zero, 1, &clear_rect);
   ++merges_;
   return true;
 }

@@ -53,7 +53,7 @@ void GpuProfiler::Arm(uint64_t first, uint32_t frames, const std::string& name) 
 }
 
 void GpuProfiler::ListStart(ID3D12GraphicsCommandList* cmd) {
-  if (!armed_.load()) return;
+  if (!armed_.load(std::memory_order_relaxed)) return;
   std::lock_guard lock(mutex_);
   ListState& state = lists_[cmd];
   state.generation = ++generations_;
@@ -86,16 +86,25 @@ void GpuProfiler::Add(ID3D12GraphicsCommandList* cmd, uint64_t frame, std::strin
 }
 
 void GpuProfiler::ListEnd(ID3D12GraphicsCommandList* cmd, uint64_t frame, uint32_t draws) {
-  bool open = false;
-  {
-    std::lock_guard lock(mutex_);
-    const auto it = lists_.find(cmd);
-    open = it != lists_.end() && it->second.last >= 0;
+  if (!armed_.load(std::memory_order_relaxed) || heap_ == nullptr) return;
+  if (cmd->GetType() == D3D12_COMMAND_LIST_TYPE_COPY || cmd->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) return;
+  std::lock_guard lock(mutex_);
+  const auto it = lists_.find(cmd);
+  if (it == lists_.end() || it->second.last < 0) return;
+  if (used_ >= kCapacity) {
+    ++dropped_;
+    return;
   }
-  if (open && armed_.load()) Add(cmd, frame, "<end>", draws);  // also for lists closed just after the last frame
+  ListState& state = it->second;
+  if (draws != UINT32_MAX) records_[state.last].draws = draws;
+  const uint32_t query = used_++;
+  cmd->EndQuery(heap_, D3D12_QUERY_TYPE_TIMESTAMP, query);
+  records_.push_back({cmd, state.generation, frame, query, state.order++, 0, "<end>"});
+  state.last = static_cast<int64_t>(records_.size()) - 1;
 }
 
 bool GpuProfiler::TakeForced(ID3D12GraphicsCommandList* cmd) {
+  if (!armed_.load(std::memory_order_relaxed)) return false;
   std::lock_guard lock(mutex_);
   const auto it = lists_.find(cmd);
   if (it == lists_.end() || !it->second.forced) return false;
@@ -104,6 +113,7 @@ bool GpuProfiler::TakeForced(ID3D12GraphicsCommandList* cmd) {
 }
 
 void GpuProfiler::Force(ID3D12GraphicsCommandList* cmd) {
+  if (!armed_.load(std::memory_order_relaxed)) return;
   std::lock_guard lock(mutex_);
   lists_[cmd].forced = true;
 }

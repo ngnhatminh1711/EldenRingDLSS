@@ -12,6 +12,8 @@
 
 namespace erdlss {
 
+class SharedSrvRing;
+
 struct AoUpscaleInputs {
   ID3D12Resource* depth = nullptr;  // full size, D32S8 (R32G8X24_TYPELESS)
   ID3D12Resource* src = nullptr;    // half size, R8G8B8A8_UNORM
@@ -28,7 +30,7 @@ struct AoUpscaleInputs {
 
 class AoUpscale {
  public:
-  bool Init(ID3D12Device* device);
+  bool Init(ID3D12Device* device, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();
   bool Run(ID3D12GraphicsCommandList* cmd, const AoUpscaleInputs& in);
   bool ready() const { return pso_ != nullptr; }
@@ -37,6 +39,7 @@ class AoUpscale {
  private:
   static constexpr uint32_t kSlots = 64;  // descriptor ring: 2 SRVs per run
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
   ID3D12RootSignature* rs_ = nullptr;
   ID3D12PipelineState* pso_ = nullptr;
   ID3D12PipelineState* pso_full_ = nullptr;

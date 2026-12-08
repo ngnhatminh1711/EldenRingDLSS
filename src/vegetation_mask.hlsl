@@ -10,11 +10,18 @@ cbuffer Params : register(b0) {
   float g_Strength;
   uint g_Class;
   uint g_Everything;
-  uint g_Unused;
+  uint g_PackedSize;  // low 16 bits: width, high 16 bits: height
 };
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+  const uint width = g_PackedSize & 0xFFFFu;
+  const uint height = g_PackedSize >> 16;
+  if (id.x >= width || id.y >= height) return;
+  if (g_Everything != 0) {
+    g_Mask[id.xy] = g_Strength;
+    return;
+  }
   const uint s = g_Stencil.Load(int3(id.xy, 0));
-  g_Mask[id.xy] = (g_Everything != 0 || (s & 3) == g_Class) ? g_Strength : 0.0;
+  g_Mask[id.xy] = (s & 3) == g_Class ? g_Strength : 0.0;
 }

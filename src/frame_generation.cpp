@@ -477,15 +477,16 @@ ID3D12Resource* CreateTexture(ID3D12Device* device, uint32_t width, uint32_t hei
 }
 
 constexpr D3D12_RESOURCE_STATES kTagged = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-constexpr uint32_t kSrvSlots = 4;  // descriptor pairs (UI layer copy, alpha): a new pair whenever the textures change
+constexpr uint32_t kSrvSlots = 16;  // descriptor pairs (UI SRV, alpha UAV) when using the fallback heap
 
 }  // namespace
 
 bool FrameGeneration::Init(ID3D12Device* device, const std::wstring& dir, const std::wstring& log_dir,
-                           HMODULE reshade, LogFn log) {
+                           HMODULE reshade, LogFn log, SharedSrvRing* shared_ring) {
   g_log = log;
   g_reshade = reshade;
   device_ = device;
+  shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   dir_ = dir;
   log_dir_ = log_dir;
   if (reshade == nullptr) {
@@ -634,12 +635,21 @@ void FrameGeneration::Shutdown() {
   {
     std::lock_guard lock(ui_mutex_);
     ReleaseUiTargets();
+    Release(dummy_ui_);
+    dummy_ui_cleared_ = false;
     for (const Retired& r : retired_) r.res->Release();
     retired_.clear();
+    has_retired_.store(false, std::memory_order_relaxed);
     Release(alpha_pso_);
     Release(rs_);
     Release(srv_heap_);
     Release(rtv_heap_);
+    shared_ring_ = nullptr;
+  }
+  {
+    std::lock_guard lock(token_mutex_);
+    cached_token_frame_ = 0;
+    cached_token_ = nullptr;
   }
   g_sl.shutdown();
   if (g_sl_device != nullptr) g_sl_device->Release();
@@ -660,8 +670,12 @@ std::string FrameGeneration::status() {
 }
 
 void* FrameGeneration::Token(uint32_t frame) {
+  std::lock_guard lock(token_mutex_);
+  if (cached_token_ != nullptr && cached_token_frame_ == frame) return cached_token_;
   sl::FrameToken* token = nullptr;
   if (g_sl.token == nullptr || g_sl.token(token, &frame) != sl::Result::eOk) return nullptr;
+  cached_token_frame_ = frame;
+  cached_token_ = token;
   return token;
 }
 
@@ -671,11 +685,12 @@ void FrameGeneration::Marker(uint32_t marker, uint32_t frame) {
 }
 
 void FrameGeneration::TagScene(const FgSceneInputs& in) {
-  if (!g_attached.load() || mode_.load() == 0 || in.cmd == nullptr || in.depth == nullptr || in.motion == nullptr ||
-      in.width == 0 || in.height == 0)
+  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0 || in.cmd == nullptr ||
+      in.depth == nullptr || in.motion == nullptr || in.width == 0 || in.height == 0)
     return;
-  const uint32_t frame = frame_.load();
-  const uint32_t last = scene_frame_.load();
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
+  if (frame < hold_until_.load(std::memory_order_relaxed)) return;
+  const uint32_t last = scene_frame_.load(std::memory_order_relaxed);
   if (last == frame) return;  // the constants must not change within a frame
   sl::Constants c;
   std::string error;
@@ -704,28 +719,68 @@ void FrameGeneration::TagScene(const FgSceneInputs& in) {
   scene_frame_ = frame;
 }
 
+ID3D12Resource* FrameGeneration::DummyUi() {
+  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0) return nullptr;
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
+  if (frame < hold_until_.load(std::memory_order_relaxed) || ui_frame_.load(std::memory_order_relaxed) == frame)
+    return nullptr;
+  std::lock_guard lock(ui_mutex_);
+  if (ui_failed_ || ui_busy_ || device_ == nullptr) return nullptr;
+  if (dummy_ui_ == nullptr) {
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 1;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_CLEAR_VALUE clear = {};
+    clear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    clear.Color[3] = 1.0f;  // {0, 0, 0, 1}: transparent UI (out = scene * 1 + 0)
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                &clear, IID_PPV_ARGS(&dummy_ui_)))) {
+      dummy_ui_ = nullptr;
+      return nullptr;
+    }
+    dummy_ui_->SetName(L"EldenRingDLSS frame generation dummy UI");
+    dummy_ui_cleared_ = false;
+  }
+  return dummy_ui_;
+}
+
+ID3D12DescriptorHeap* FrameGeneration::ui_srv_heap() const {
+  return shared_ring_ != nullptr ? shared_ring_->heap() : srv_heap_;
+}
+
 bool FrameGeneration::CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32_t height,
-                                      const D3D12_RESOURCE_DESC& ui_desc) {
-  if (hudless_ != nullptr && hudless_format_ == format && ui_width_ == width && ui_height_ == height &&
-      backup_->GetDesc().Format == ui_desc.Format)
-    return true;
-  ReleaseUiTargets();
+                                      const D3D12_RESOURCE_DESC& ui_desc, bool need_backup) {
+  const bool have_main = hudless_ != nullptr && hudless_format_ == format && ui_width_ == width && ui_height_ == height;
+  if (have_main && (!need_backup || (backup_ != nullptr && backup_->GetDesc().Format == ui_desc.Format))) return true;
+  if (!have_main) ReleaseUiTargets();
   if (rs_ == nullptr) {
     const D3D12_DESCRIPTOR_RANGE ranges[2] = {Range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0),
                                               Range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 1)};
-    D3D12_ROOT_PARAMETER param = {};
-    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    param.DescriptorTable = {2, ranges};
-    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    rs_ = CreateRootSignature(device_, {1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {2, ranges};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants = {0, 0, 2};  // g_Size (width, height)
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rs_ = CreateRootSignature(device_, {2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {};
     pso.pRootSignature = rs_;
     pso.CS = {kUiAlphaCs, sizeof(kUiAlphaCs)};
     D3D12_DESCRIPTOR_HEAP_DESC srv = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSrvSlots * 2,
                                       D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    D3D12_DESCRIPTOR_HEAP_DESC rtv = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-    if (rs_ == nullptr || FAILED(device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(&alpha_pso_))) ||
-        FAILED(device_->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&srv_heap_))) ||
+    D3D12_DESCRIPTOR_HEAP_DESC rtv = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    const bool srv_ok =
+        shared_ring_ != nullptr || SUCCEEDED(device_->CreateDescriptorHeap(&srv, IID_PPV_ARGS(&srv_heap_)));
+    if (rs_ == nullptr || FAILED(device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(&alpha_pso_))) || !srv_ok ||
         FAILED(device_->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&rtv_heap_)))) {
       Log(1, "Frame generation: the UI alpha pass could not be created.");
       return false;
@@ -733,49 +788,51 @@ bool FrameGeneration::CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32
     srv_increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     rtv_increment_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
   }
-  hudless_ = CreateTexture(device_, width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kTagged,
-                           L"EldenRingDLSS frame generation scene without UI");
-  alpha_ = CreateTexture(device_, width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                         kTagged, L"EldenRingDLSS frame generation UI alpha");
-  backup_ = CreateTexture(device_, width, height, ui_desc.Format, D3D12_RESOURCE_FLAG_NONE,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE, L"EldenRingDLSS frame generation UI layer copy");
-  if (hudless_ == nullptr || alpha_ == nullptr || backup_ == nullptr) {
-    ReleaseUiTargets();
-    Log(1, "Frame generation: the UI capture textures could not be created.");
-    return false;
+  if (!have_main) {
+    hudless_ = CreateTexture(device_, width, height, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kTagged,
+                             L"EldenRingDLSS frame generation scene without UI");
+    alpha_ = CreateTexture(device_, width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                           kTagged, L"EldenRingDLSS frame generation UI alpha");
+    if (hudless_ == nullptr || alpha_ == nullptr) {
+      ReleaseUiTargets();
+      Log(1, "Frame generation: the UI capture textures could not be created.");
+      return false;
+    }
+    D3D12_RENDER_TARGET_VIEW_DESC rv = {};
+    rv.Format = format;
+    rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    device_->CreateRenderTargetView(hudless_, &rv, rtv_heap_->GetCPUDescriptorHandleForHeapStart());
+    hudless_format_ = format;
+    ui_width_ = width;
+    ui_height_ = height;
+    char text[160];
+    std::snprintf(text, sizeof(text), "Frame generation: capturing the UI at %ux%u (format %d, UI layer format %d).",
+                  width, height, static_cast<int>(format), static_cast<int>(ui_desc.Format));
+    Log(3, text);
   }
-  D3D12_RENDER_TARGET_VIEW_DESC rv = {};
-  rv.Format = format;
-  rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-  device_->CreateRenderTargetView(hudless_, &rv, rtv_heap_->GetCPUDescriptorHandleForHeapStart());
-  srv_slot_ = (srv_slot_ + 1) % kSrvSlots;
-  D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-  cpu.ptr += static_cast<SIZE_T>(srv_slot_) * 2 * srv_increment_;
-  D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-  sv.Format = Typed(ui_desc.Format);
-  sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  sv.Texture2D.MipLevels = 1;
-  device_->CreateShaderResourceView(backup_, &sv, cpu);
-  cpu.ptr += srv_increment_;
-  D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
-  uv.Format = DXGI_FORMAT_R8_UNORM;
-  uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  device_->CreateUnorderedAccessView(alpha_, nullptr, &uv, cpu);
-  hudless_format_ = format;
-  ui_width_ = width;
-  ui_height_ = height;
-  char text[160];
-  std::snprintf(text, sizeof(text), "Frame generation: capturing the UI at %ux%u (format %d, UI layer format %d).",
-                width, height, static_cast<int>(format), static_cast<int>(ui_desc.Format));
-  Log(3, text);
+  if (need_backup && (backup_ == nullptr || backup_->GetDesc().Format != ui_desc.Format)) {
+    if (backup_ != nullptr) {
+      retired_.push_back({backup_, frame_.load(std::memory_order_relaxed)});
+      has_retired_.store(true, std::memory_order_relaxed);
+      backup_ = nullptr;
+    }
+    backup_ = CreateTexture(device_, width, height, ui_desc.Format, D3D12_RESOURCE_FLAG_NONE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE, L"EldenRingDLSS frame generation UI layer copy");
+    if (backup_ == nullptr) {
+      Log(1, "Frame generation: the UI backup texture could not be created.");
+      return false;
+    }
+  }
   return true;
 }
 
 void FrameGeneration::ReleaseUiTargets() {
-  const uint32_t frame = frame_.load();
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
   for (ID3D12Resource** res : {&hudless_, &alpha_, &backup_}) {
-    if (*res != nullptr) retired_.push_back({*res, frame});
+    if (*res != nullptr) {
+      retired_.push_back({*res, frame});
+      has_retired_.store(true, std::memory_order_relaxed);
+    }
     *res = nullptr;
   }
   hudless_format_ = DXGI_FORMAT_UNKNOWN;
@@ -784,17 +841,21 @@ void FrameGeneration::ReleaseUiTargets() {
 
 bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state,
                               DXGI_FORMAT format, uint32_t width, uint32_t height,
-                              D3D12_CPU_DESCRIPTOR_HANDLE* hudless) {
-  if (!g_attached.load() || mode_.load() == 0 || cmd == nullptr || ui == nullptr || hudless == nullptr) return false;
+                              D3D12_CPU_DESCRIPTOR_HANDLE* hudless, bool use_backup) {
+  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0 || cmd == nullptr ||
+      ui == nullptr || hudless == nullptr)
+    return false;
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
+  if (frame < hold_until_.load(std::memory_order_relaxed)) return false;
   std::lock_guard lock(ui_mutex_);
   // One capture per frame (the first composite), and none while another command list is between BeginUi and EndUi.
-  if (ui_failed_ || ui_busy_ || ui_frame_.load() == frame_.load()) return false;
+  if (ui_failed_ || ui_busy_ || ui_frame_.load(std::memory_order_relaxed) == frame) return false;
   const D3D12_RESOURCE_DESC ud = ui->GetDesc();
   const bool readable = (ui_state & D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE) != 0 &&
                         (ui_state & ~D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE) == 0;
   if (ud.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ud.Width != width || ud.Height != height ||
       ud.MipLevels != 1 || ud.DepthOrArraySize != 1 || ud.SampleDesc.Count != 1 ||
-      (ud.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0 || !readable) {
+      (use_backup && (ud.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) || !readable) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
       char text[200];
@@ -807,21 +868,84 @@ bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui
     }
     return false;
   }
-  if (!CreateUiTargets(format, width, height, ud)) {
+  if (!CreateUiTargets(format, width, height, ud, use_backup)) {
     ui_failed_ = true;
     return false;
   }
+
+  SharedSrvRing::Allocation alloc;
+  if (shared_ring_ != nullptr) {
+    alloc = shared_ring_->Allocate(2);
+  } else {
+    srv_slot_ = (srv_slot_ + 1) % kSrvSlots;
+    alloc.heap = srv_heap_;
+    alloc.increment = srv_increment_;
+    alloc.cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    alloc.cpu.ptr += static_cast<SIZE_T>(srv_slot_) * 2 * srv_increment_;
+    alloc.gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    alloc.gpu.ptr += static_cast<UINT64>(srv_slot_) * 2 * srv_increment_;
+  }
+  if (alloc.heap == nullptr) return false;
+
+  D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+  sv.Format = Typed(ud.Format);
+  sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  sv.Texture2D.MipLevels = 1;
+  device_->CreateShaderResourceView(use_backup ? backup_ : ui, &sv, alloc.cpu);
+  D3D12_CPU_DESCRIPTOR_HANDLE uav_cpu = alloc.cpu;
+  uav_cpu.ptr += alloc.increment;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+  uv.Format = DXGI_FORMAT_R8_UNORM;
+  uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device_->CreateUnorderedAccessView(alpha_, nullptr, &uv, uav_cpu);
+
+  const uint32_t size[2] = {width, height};
+  if (!use_backup) {
+    // Zero-copy path: compute UI alpha directly from `ui` while the caller substitutes DummyUi() in a cloned
+    // descriptor table for the HUD-less draw, avoiding backup_ allocation, two full-res copies and ClearRTV.
+    D3D12_RESOURCE_BARRIER b[4];
+    UINT n = 0;
+    if (dummy_ui_ != nullptr && !dummy_ui_cleared_) {
+      D3D12_CPU_DESCRIPTOR_HANDLE dummy_rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+      dummy_rtv.ptr += static_cast<SIZE_T>(2) * rtv_increment_;
+      D3D12_RENDER_TARGET_VIEW_DESC drv = {};
+      drv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      drv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+      device_->CreateRenderTargetView(dummy_ui_, &drv, dummy_rtv);
+      const float no_ui[4] = {0, 0, 0, 1};
+      cmd->ClearRenderTargetView(dummy_rtv, no_ui, 0, nullptr);
+      b[n++] = Transition(dummy_ui_, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      dummy_ui_cleared_ = true;
+    }
+    const bool need_ui_bar = (ui_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    b[n++] = Transition(alpha_, kTagged, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    b[n++] = Transition(hudless_, kTagged, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (need_ui_bar) b[n++] = Transition(ui, ui_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cmd->ResourceBarrier(n, b);
+
+    cmd->SetDescriptorHeaps(1, &alloc.heap);
+    cmd->SetComputeRootSignature(rs_);
+    cmd->SetPipelineState(alpha_pso_);
+    cmd->SetComputeRootDescriptorTable(0, alloc.gpu);
+    cmd->SetComputeRoot32BitConstants(1, 2, size, 0);
+    cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+
+    ui_used_backup_ = false;
+    ui_transitioned_ = need_ui_bar;
+    *hudless = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+    ui_busy_ = true;
+    return true;
+  }
+
+  // Fallback path: store the UI layer, make its alpha and clear it to "no UI" so the composite draws the scene alone.
   D3D12_CPU_DESCRIPTOR_HANDLE ui_rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   ui_rtv.ptr += rtv_increment_;
   D3D12_RENDER_TARGET_VIEW_DESC rv = {};
   rv.Format = Typed(ud.Format);
   rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
   device_->CreateRenderTargetView(ui, &rv, ui_rtv);
-  D3D12_GPU_DESCRIPTOR_HANDLE table = srv_heap_->GetGPUDescriptorHandleForHeapStart();
-  table.ptr += static_cast<UINT64>(srv_slot_) * 2 * srv_increment_;
 
-  // Store the UI layer, make its alpha (UIScene's alpha is how much of the scene shows through) and clear it to "no
-  // UI": the composite then draws the scene alone.
   D3D12_RESOURCE_BARRIER b[3] = {Transition(ui, ui_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                  Transition(backup_, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
   cmd->ResourceBarrier(2, b);
@@ -832,15 +956,18 @@ bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui
   cmd->ResourceBarrier(3, b);
   const float no_ui[4] = {0, 0, 0, 1};
   cmd->ClearRenderTargetView(ui_rtv, no_ui, 0, nullptr);
-  cmd->SetDescriptorHeaps(1, &srv_heap_);
+  cmd->SetDescriptorHeaps(1, &alloc.heap);
   cmd->SetComputeRootSignature(rs_);
   cmd->SetPipelineState(alpha_pso_);
-  cmd->SetComputeRootDescriptorTable(0, table);
+  cmd->SetComputeRootDescriptorTable(0, alloc.gpu);
+  cmd->SetComputeRoot32BitConstants(1, 2, size, 0);
   cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
   b[0] = Transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, ui_state);
   b[1] = Transition(alpha_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kTagged);
   b[2] = Transition(hudless_, kTagged, D3D12_RESOURCE_STATE_RENDER_TARGET);
   cmd->ResourceBarrier(3, b);
+  ui_used_backup_ = true;
+  ui_transitioned_ = false;
   *hudless = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
   ui_busy_ = true;
   return true;
@@ -850,16 +977,26 @@ void FrameGeneration::EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, 
   std::lock_guard lock(ui_mutex_);
   if (!ui_busy_ || hudless_ == nullptr) return;
   ui_busy_ = false;
-  D3D12_RESOURCE_BARRIER b[3] = {
-      Transition(hudless_, D3D12_RESOURCE_STATE_RENDER_TARGET, kTagged),
-      Transition(ui, ui_state, D3D12_RESOURCE_STATE_COPY_DEST),
-      Transition(backup_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)};
-  cmd->ResourceBarrier(3, b);
-  cmd->CopyResource(ui, backup_);
-  b[0] = Transition(ui, D3D12_RESOURCE_STATE_COPY_DEST, ui_state);
-  cmd->ResourceBarrier(1, b);
+  if (!ui_used_backup_) {
+    D3D12_RESOURCE_BARRIER b[3];
+    UINT n = 0;
+    b[n++] = Transition(hudless_, D3D12_RESOURCE_STATE_RENDER_TARGET, kTagged);
+    b[n++] = Transition(alpha_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kTagged);
+    if (ui_transitioned_) b[n++] = Transition(ui, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ui_state);
+    cmd->ResourceBarrier(n, b);
+    ui_transitioned_ = false;
+  } else {
+    D3D12_RESOURCE_BARRIER b[3] = {
+        Transition(hudless_, D3D12_RESOURCE_STATE_RENDER_TARGET, kTagged),
+        Transition(ui, ui_state, D3D12_RESOURCE_STATE_COPY_DEST),
+        Transition(backup_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+    cmd->ResourceBarrier(3, b);
+    cmd->CopyResource(ui, backup_);
+    b[0] = Transition(ui, D3D12_RESOURCE_STATE_COPY_DEST, ui_state);
+    cmd->ResourceBarrier(1, b);
+  }
 
-  const uint32_t frame = frame_.load();
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
   auto* const token = static_cast<sl::FrameToken*>(Token(frame));
   if (token == nullptr) return;
   sl::Resource scene(sl::ResourceType::eTex2d, hudless_, static_cast<uint32_t>(kTagged));
@@ -877,17 +1014,17 @@ void FrameGeneration::EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, 
 }
 
 void FrameGeneration::BeforePresent() {
-  if (!loaded_.load()) return;
-  const uint32_t frame = frame_.load();
-  const int mode = mode_.load();
+  if (!loaded_.load(std::memory_order_relaxed)) return;
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
+  const int mode = mode_.load(std::memory_order_relaxed);
   // Reflex: DLSS-G requires its low-latency mode; set it before the options so a change applies together.
-  const int reflex = reflex_.load() || mode != 0 ? 1 : 0;
+  const int reflex = reflex_.load(std::memory_order_relaxed) || mode != 0 ? 1 : 0;
   if (reflex != applied_reflex_) {
     sl::ReflexOptions options;
     options.mode = reflex != 0 ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff;
     if (g_sl.reflex_options(options) == sl::Result::eOk) applied_reflex_ = reflex;
   }
-  if (g_attached.load()) {
+  if (g_attached.load(std::memory_order_relaxed)) {
     if (!caps_known_) {  // the GPU's maximum multiplier, before the first options
       caps_known_ = true;
       sl::DLSSGState state;
@@ -898,7 +1035,8 @@ void FrameGeneration::BeforePresent() {
     }
     // Generated frames need this frame's camera, depth and motion and its image without the UI; without them (menus,
     // loading screens, the first frames) or around a fullscreen change or resize, DLSS-G is off for the frame.
-    const bool scene = scene_frame_.load() == frame, ui = ui_frame_.load() == frame;
+    const bool scene = scene_frame_.load(std::memory_order_relaxed) == frame;
+    const bool ui = ui_frame_.load(std::memory_order_relaxed) == frame;
     const bool inputs = scene && ui;
     ++window_frames_;
     window_scene_ += scene ? 1 : 0;
@@ -907,16 +1045,18 @@ void FrameGeneration::BeforePresent() {
       inputs_logged_ = true;
       Log(3, "Frame generation: first frame with all inputs (frame " + std::to_string(frame) + ").");
     }
-    const bool on = mode != 0 && inputs && frame >= hold_until_.load();
-    const uint32_t max = std::max(1u, max_generated_.load());
-    const bool dynamic = mode < 0 && dynamic_supported_.load();
+    const bool on = mode != 0 && inputs && frame >= hold_until_.load(std::memory_order_relaxed);
+    const uint32_t max = std::max(1u, max_generated_.load(std::memory_order_relaxed));
+    const bool dynamic = mode < 0 && dynamic_supported_.load(std::memory_order_relaxed);
     const uint32_t generated = mode < 0 ? max : std::clamp(static_cast<uint32_t>(std::max(mode, 2) - 1), 1u, max);
     const int effective = on ? (dynamic ? -1 : static_cast<int>(generated) + 1) : 0;
     if (effective != applied_mode_) {
       sl::DLSSGOptions options;
       options.mode = !on ? sl::DLSSGMode::eOff : dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
       options.numFramesToGenerate = generated;
-      options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+      // Only retain DLSS-G's internal VRAM while the user wants FG on (e.g. paused in menus/loading); when the user
+      // explicitly disables FG (mode == 0), release DLSS-G resources and our UI capture targets to free VRAM.
+      options.flags = mode != 0 ? sl::DLSSGFlags::eRetainResourcesWhenOff : static_cast<sl::DLSSGFlags>(0);
       // The scene and the UI are interpolated separately (the UI from the HUD-less image and the UI's alpha).
       options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
       const sl::Result r = g_sl.dlssg_options(kViewport, options);
@@ -927,63 +1067,79 @@ void FrameGeneration::BeforePresent() {
         if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
       }
     }
+    if (mode == 0 && hudless_ != nullptr) {
+      std::lock_guard lock(ui_mutex_);
+      if (!ui_busy_) ReleaseUiTargets();
+    }
   }
-  Marker(static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd), frame);
-  Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentStart), frame);
+  if (mode != 0 || reflex != 0 || applied_mode_ > 0 || applied_mode_ == -1 || applied_reflex_ != 0) {
+    Marker(static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd), frame);
+    Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentStart), frame);
+  }
 }
 
 void FrameGeneration::AfterPresent() {
-  if (!loaded_.load()) return;
-  const uint32_t frame = frame_.load();
-  Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentEnd), frame);
+  if (!loaded_.load(std::memory_order_relaxed)) return;
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
+  const bool active = mode_.load(std::memory_order_relaxed) != 0 || reflex_.load(std::memory_order_relaxed) ||
+                      applied_mode_ > 0 || applied_mode_ == -1 || applied_reflex_ != 0;
+  if (active) Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentEnd), frame);
   const uint32_t next = frame + 1;
-  frame_ = next;
-  submit_marked_ = false;
-  // The next frame starts here: Reflex sleeps until it can start just in time.
-  if (auto* const token = static_cast<sl::FrameToken*>(Token(next))) g_sl.reflex_sleep(*token);
-  Marker(static_cast<uint32_t>(sl::PCLMarker::eSimulationStart), next);
+  frame_.store(next, std::memory_order_relaxed);
+  submit_marked_.store(false, std::memory_order_relaxed);
+  if (active) {
+    // The next frame starts here: Reflex sleeps until it can start just in time.
+    if (auto* const token = static_cast<sl::FrameToken*>(Token(next))) g_sl.reflex_sleep(*token);
+    Marker(static_cast<uint32_t>(sl::PCLMarker::eSimulationStart), next);
 
-  if (g_attached.load() && next - last_state_frame_ >= 30) {
-    last_state_frame_ = next;
-    sl::DLSSGState state;
-    if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
-      max_generated_ = std::max(1u, state.numFramesToGenerateMax);
-      dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
-      // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
-      char text[256];
-      std::snprintf(text, sizeof(text),
-                    "%s, %u frames shown per rendered frame, up to %ux%s, status 0x%x; inputs in the last %u frames: "
-                    "scene %u, UI %u",
-                    applied_mode_ == 0 ? "not generating" : "generating", state.numFramesActuallyPresented,
-                    state.numFramesToGenerateMax + 1, dynamic_supported_.load() ? " (dynamic available)" : "",
-                    static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_);
-      window_frames_ = window_scene_ = window_ui_ = 0;
-      // In the log at the start, whenever DLSS-G's status changes, and every 3000 frames.
-      static uint32_t logged_status = ~0u;
-      ++state_updates_;
-      if (static_cast<uint32_t>(state.status) != logged_status || state_updates_ <= 5 || state_updates_ % 100 == 0) {
-        logged_status = static_cast<uint32_t>(state.status);
-        Log(logged_status == 0 ? 3 : 2, std::string("Frame generation: DLSS-G state ") + text + ".");
+    if (g_attached.load(std::memory_order_relaxed) && next - last_state_frame_ >= 30) {
+      last_state_frame_ = next;
+      sl::DLSSGState state;
+      if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
+        max_generated_ = std::max(1u, state.numFramesToGenerateMax);
+        dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+        // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
+        char text[256];
+        std::snprintf(text, sizeof(text),
+                      "%s, %u frames shown per rendered frame, up to %ux%s, status 0x%x; inputs in the last %u frames: "
+                      "scene %u, UI %u",
+                      applied_mode_ == 0 ? "not generating" : "generating", state.numFramesActuallyPresented,
+                      state.numFramesToGenerateMax + 1, dynamic_supported_.load() ? " (dynamic available)" : "",
+                      static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_);
+        window_frames_ = window_scene_ = window_ui_ = 0;
+        // In the log at the start, whenever DLSS-G's status changes, and every 3000 frames.
+        static uint32_t logged_status = ~0u;
+        ++state_updates_;
+        if (static_cast<uint32_t>(state.status) != logged_status || state_updates_ <= 5 || state_updates_ % 100 == 0) {
+          logged_status = static_cast<uint32_t>(state.status);
+          Log(logged_status == 0 ? 3 : 2, std::string("Frame generation: DLSS-G state ") + text + ".");
+        }
+        std::lock_guard lock(state_mutex_);
+        state_text_ = text;
+        status_ = "running";
       }
-      std::lock_guard lock(state_mutex_);
-      state_text_ = text;
-      status_ = "running";
     }
   }
-  std::lock_guard lock(ui_mutex_);
-  for (auto it = retired_.begin(); it != retired_.end();) {
-    if (next > it->frame + 8) {
-      it->res->Release();
-      it = retired_.erase(it);
-    } else {
-      ++it;
+  if (has_retired_.load(std::memory_order_relaxed)) {
+    std::lock_guard lock(ui_mutex_);
+    for (auto it = retired_.begin(); it != retired_.end();) {
+      if (next > it->frame + 8) {
+        it->res->Release();
+        it = retired_.erase(it);
+      } else {
+        ++it;
+      }
     }
+    has_retired_.store(!retired_.empty(), std::memory_order_relaxed);
   }
 }
 
 void FrameGeneration::OnSubmit() {
-  if (!loaded_.load() || submit_marked_.exchange(true)) return;
-  const uint32_t frame = frame_.load();
+  if (!loaded_.load(std::memory_order_relaxed)) return;
+  if (mode_.load(std::memory_order_relaxed) == 0 && !reflex_.load(std::memory_order_relaxed)) return;
+  if (submit_marked_.load(std::memory_order_relaxed) || submit_marked_.exchange(true, std::memory_order_relaxed))
+    return;
+  const uint32_t frame = frame_.load(std::memory_order_relaxed);
   Marker(static_cast<uint32_t>(sl::PCLMarker::eSimulationEnd), frame);
   Marker(static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitStart), frame);
 }

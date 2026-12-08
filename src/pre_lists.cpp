@@ -12,16 +12,34 @@
 namespace erdlss {
 
 bool PreLists::Init(ID3D12Device* device) {
+  auto cleanup = [this] {
+    for (Submission& sub : lists_) {
+      Release(sub.list);
+      Release(sub.allocator);
+      sub.done = 0;
+    }
+    Release(fence_);
+    if (event_ != nullptr) {
+      CloseHandle(event_);
+      event_ = nullptr;
+    }
+  };
   for (Submission& sub : lists_) {
     if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&sub.allocator))) ||
         FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, sub.allocator, nullptr,
                                          IID_PPV_ARGS(&sub.list))) ||
-        FAILED(sub.list->Close()))
+        FAILED(sub.list->Close())) {
+      cleanup();
       return false;
+    }
     sub.list->SetName(L"EldenRingDLSS patches");
   }
   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  return event_ != nullptr && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)));
+  if (event_ == nullptr || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)))) {
+    cleanup();
+    return false;
+  }
+  return true;
 }
 
 void PreLists::Shutdown() {

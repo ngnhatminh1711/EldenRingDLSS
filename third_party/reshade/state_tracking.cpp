@@ -48,6 +48,11 @@ void state_block::clear()
 	back_stencil_reference_value = 0;
 	viewports.clear();
 	scissor_rects.clear();
+	for (auto &entry : descriptor_tables)
+	{
+		entry.second.first = { 0 };
+		entry.second.second.clear();
+	}
 	descriptor_tables.clear();
 }
 

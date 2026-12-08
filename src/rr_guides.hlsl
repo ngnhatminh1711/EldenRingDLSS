@@ -13,10 +13,11 @@ Texture2D<float4> g_gbuffer2 : register(t2);
 Texture2D<float> g_depth : register(t3);
 
 cbuffer Constants : register(b0) {
-  float4 g_inv_proj[4];  // rows: view position = (dot(row_i, (ndc, depth, 1)))_i, divided by w
-  float4 g_camera[3];    // rows: world direction = dot(row_i.xyz, view direction)
-  float2 g_size;         // viewport (render) size
-  float2 g_inv_size;
+  float3 g_ray_origin;  // unnormalized world direction toward camera at UV (0, 0)
+  float g_pad0;
+  float3 g_ray_dx;      // delta across UV.x in [0, 1]
+  float g_pad1;
+  float3 g_ray_dy;      // delta across UV.y in [0, 1]
 };
 
 // NVIDIA, DLSS-RR Integration Guide, appendix ([Ray Tracing Gems, chapter 32]).
@@ -34,9 +35,18 @@ float3 EnvBRDFApprox2(float3 specular_color, float alpha, float nov) {
   return mad(specular_color, max(0.0f, scale), max(0.0f, bias));
 }
 
-float4 VSMain(uint id : SV_VertexID) : SV_Position {
+struct VsOut {
+  float4 position : SV_Position;
+  float3 toward_camera : TEXCOORD0;
+};
+
+VsOut VSMain(uint id : SV_VertexID) {
   const float2 uv = float2((id << 1) & 2, id & 2);
-  return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+  VsOut o;
+  o.position = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+  // Perspective view direction is an exact affine function of screen UV (view.w cancels in normalize).
+  o.toward_camera = g_ray_origin + uv.x * g_ray_dx + uv.y * g_ray_dy;
+  return o;
 }
 
 struct Guides {
@@ -45,8 +55,8 @@ struct Guides {
   float4 specular_albedo : SV_Target2;
 };
 
-Guides PSMain(float4 position : SV_Position) {
-  const int2 p = int2(position.xy);
+Guides PSMain(VsOut input) {
+  const int2 p = int2(input.position.xy);
   Guides o;
   const float depth = g_depth.Load(int3(p, 0));
   if (depth <= 0.0f) {
@@ -60,12 +70,7 @@ Guides PSMain(float4 position : SV_Position) {
   const float3 base = g_gbuffer2.Load(int3(p, 0)).rgb;
   const float metalness = saturate(g1.x);
   const float roughness = 1.0f - 0.95f * sqrt(saturate(g1.y));
-  const float2 ndc = float2(position.x * g_inv_size.x * 2.0f - 1.0f, 1.0f - position.y * g_inv_size.y * 2.0f);
-  const float4 h = float4(ndc, depth, 1.0f);
-  const float4 view = float4(dot(g_inv_proj[0], h), dot(g_inv_proj[1], h), dot(g_inv_proj[2], h), dot(g_inv_proj[3], h));
-  const float3 v = view.xyz / view.w;
-  const float3 toward_camera =
-      -normalize(float3(dot(g_camera[0].xyz, v), dot(g_camera[1].xyz, v), dot(g_camera[2].xyz, v)));
+  const float3 toward_camera = normalize(input.toward_camera);
   const float3 f0 = lerp(0.04f, base, metalness);
   o.normal_roughness = float4(n, roughness);
   o.diffuse_albedo = float4(base * (1.0f - metalness), 1.0f);

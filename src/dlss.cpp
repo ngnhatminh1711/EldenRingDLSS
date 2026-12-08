@@ -80,7 +80,7 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
   info.PathListInfo.Path = paths;
   info.PathListInfo.Length = 1;
   info.LoggingInfo.LoggingCallback = OnNgxLog;
-  info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+  info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_OFF;
 
   NVSDK_NGX_Result result = NVSDK_NGX_D3D12_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
                                                                 log_dir.c_str(), device, &info);
@@ -153,16 +153,31 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   // The smallest render size the mode accepts; the feature is created for the size the game renders at, not the
   // mode's largest (that would make presets L and M cost a full-size input).
   const Mode& mode = PickMode(scale);
-  uint32_t optimal_w = 0, optimal_h = 0, max_w = 0, max_h = 0, min_w = 0, min_h = 0;
-  float sharpness = 0;
-  NVSDK_NGX_Parameter* caps = nullptr;
-  if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps)) && caps != nullptr) {
-    if (NVSDK_NGX_FAILED(NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h,
-                                                       &max_w, &max_h, &min_w, &min_h, &sharpness)))
-      max_w = 0;
-    NVSDK_NGX_D3D12_DestroyParameters(caps);
+  uint32_t max_w = 0, max_h = 0, min_w = 0, min_h = 0;
+  if (cached_opt_w_ == width && cached_opt_h_ == height && cached_opt_mode_ == static_cast<int>(mode.value)) {
+    min_w = cached_min_w_;
+    min_h = cached_min_h_;
+    max_w = cached_max_w_;
+    max_h = cached_max_h_;
+  } else {
+    uint32_t optimal_w = 0, optimal_h = 0;
+    float sharpness = 0;
+    NVSDK_NGX_Parameter* caps = nullptr;
+    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps)) && caps != nullptr) {
+      if (NVSDK_NGX_FAILED(NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h,
+                                                         &max_w, &max_h, &min_w, &min_h, &sharpness)))
+        max_w = 0;
+      NVSDK_NGX_D3D12_DestroyParameters(caps);
+    }
+    if (max_w == 0 || max_h == 0 || min_w > max_w || min_h > max_h) min_w = min_h = 1;  // no usable answer
+    cached_opt_w_ = width;
+    cached_opt_h_ = height;
+    cached_opt_mode_ = static_cast<int>(mode.value);
+    cached_min_w_ = min_w;
+    cached_min_h_ = min_h;
+    cached_max_w_ = max_w;
+    cached_max_h_ = max_h;
   }
-  if (max_w == 0 || max_h == 0 || min_w > max_w || min_h > max_h) min_w = min_h = 1;  // no usable answer
   max_w = (std::clamp)(render_width, (std::min)(min_w, width), width);
   max_h = (std::clamp)(render_height, (std::min)(min_h, height), height);
   min_w = (std::min)(min_w, max_w);

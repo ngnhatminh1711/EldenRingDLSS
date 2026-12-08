@@ -95,6 +95,9 @@ class Dlss {
   uint32_t height_ = 0;
   float scale_ = 1.0f;
   uint32_t min_width_ = 0, min_height_ = 0, max_width_ = 0, max_height_ = 0;
+  uint32_t cached_opt_w_ = 0, cached_opt_h_ = 0;
+  int cached_opt_mode_ = -1;
+  uint32_t cached_min_w_ = 0, cached_min_h_ = 0, cached_max_w_ = 0, cached_max_h_ = 0;
   bool hdr_ = true;
   bool auto_exposure_ = true;
   std::string status_ = "not initialized";

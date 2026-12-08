@@ -31,7 +31,7 @@ class WindPort {
   // Ported shader variants (cbMtdParam components for the wind phase and the bend).
   enum class Variant { kGrass2, kVesitation, kGrass2Lod1 };
 
-  bool Init(ID3D12Device* device, uint32_t width, uint32_t height);
+  bool Init(ID3D12Device* device, uint32_t width, uint32_t height, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();  // the GPU must be idle
   bool ready() const { return ready_; }
   const std::string& status() const { return status_; }
@@ -57,10 +57,11 @@ class WindPort {
                    uint32_t index_count, uint32_t instance_count, uint32_t first_index, int32_t vertex_offset,
                    uint32_t first_instance);
 
-  // Merges the side targets into `motion` (R16G16_FLOAT, all-shader-resource state) where their depth matches `depth`
-  // (D32_FLOAT_S8X24 or D32_FLOAT, readable), then clears them for the next frame. Binds its own heap, root signature,
-  // pipeline, target, viewport and scissor; the caller restores the game's.
-  bool Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth);
+  // Merges the side targets into `motion` (R16G16_FLOAT, all-shader-resource state) over the active `width` x `height`
+  // subrect (or full size if 0) where their depth matches `depth`, then clears `depth_` for the next frame. Skips all
+  // GPU work if 0 grass draws ran this frame (setting `*ran = false`).
+  bool Merge(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth, uint32_t width = 0,
+             uint32_t height = 0, bool* ran = nullptr);
 
   // Builds the replacement of a Grass2 or Vesitation depth prepass pipeline: the game's pipeline `desc` with the
   // replacement pixel shader and the two side targets, on the game's root layout `layout` (identified by `layout_key`)
@@ -93,6 +94,7 @@ class WindPort {
 
  private:
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
   bool ready_ = false;
   std::string status_ = "off";
   uint32_t width_ = 0, height_ = 0;
@@ -125,6 +127,7 @@ class WindPort {
   std::vector<ID3D12PipelineState*> retired_;
 
   std::atomic<uint64_t> draws_{0};
+  std::atomic<uint32_t> frame_draws_{0};
   std::atomic<uint64_t> merges_{0};
   std::atomic<uint64_t> replaced_{0};
 };

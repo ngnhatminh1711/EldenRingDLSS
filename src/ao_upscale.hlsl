@@ -13,11 +13,11 @@ Texture2D<float4> g_src : register(t1);
 SamplerState g_point : register(s0);
 
 cbuffer Constants : register(b0) {
-  float4 g_depth_param;   // cbSSAOParam g_vDepthComputeParam
+  float4 g_depth_param;   // x = depth_param.x, y = -1 / depth_param.y (precomputed on CPU)
   float4 g_screen;        // cbSSAOParam2 g_vScreenSize: half size, 1 / half size
   float2 g_percentage;    // cbPostProcessCommon g_dynamicScreenPercentage
   float2 g_inv_viewport;  // 1 / the pass's viewport size
-  uint g_frame;
+  uint g_frame_hash;      // Hash(g_frame) precomputed on CPU
 };
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
@@ -39,7 +39,7 @@ float PSFull(float4 position : SV_Position) : SV_Target {
 float PSMain(float4 position : SV_Position) : SV_Target {
   const float2 uv = position.xy * g_inv_viewport;  // the game's TEXCOORD
   const float depth = g_depth.SampleLevel(g_point, uv * g_percentage, 0.0f);
-  const float inv_center = (g_depth_param.x - depth) / -g_depth_param.y;
+  const float inv_center = (g_depth_param.x - depth) * g_depth_param.y;
   const float2 h = g_screen.zw * 0.5f;
   const float2 lo = (uv - h) * g_percentage, hi = (uv + h) * g_percentage;
   const float4 s[4] = {g_src.SampleLevel(g_point, float2(lo.x, lo.y), 0.0f),
@@ -53,11 +53,11 @@ float PSMain(float4 position : SV_Position) : SV_Target {
   float total = 0.0f;
   [unroll] for (int i = 0; i < 4; ++i) {
     const float tap_depth = dot(s[i].yzw, float3(1.53787e-05f, 0.00392157f, 1.0f));
-    w[i] = rsqrt(max(dist[i], 1e-6f)) / (abs(tap_depth * inv_center - 1.0f) + 0.01f);
+    w[i] = rsqrt(max(dist[i], 1e-6f)) * rcp(abs(tap_depth * inv_center - 1.0f) + 0.01f);
     total += w[i];
   }
   const uint2 p = uint2(position.xy);
-  const float r = (Hash(p.x ^ Hash(p.y ^ Hash(g_frame))) & 0xFFFFFF) / 16777216.0f * total;
+  const float r = (Hash(p.x ^ Hash(p.y ^ g_frame_hash)) & 0xFFFFFFu) * (1.0f / 16777216.0f) * total;
   float sum = 0.0f;
   float ao = s[3].x;
   [unroll] for (int j = 0; j < 3; ++j) {

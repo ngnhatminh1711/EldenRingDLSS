@@ -30,7 +30,8 @@ class WindMotion {
   using RootParam = erdlss::RootParam;
 
   // Creates the resolve and patch pipelines and the buffers. `capacity` is the number of streamed vertices per frame.
-  bool Init(ID3D12Device* device, uint32_t capacity);
+  // When `init_trees` is false, the 12.75 MB SpeedTree wind buffers and pipelines are created lazily only if used.
+  bool Init(ID3D12Device* device, uint32_t capacity, bool init_trees = true, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();  // the GPU must be idle
   bool ready() const { return ready_; }
   const std::string& status() const { return status_; }
@@ -85,9 +86,9 @@ class WindMotion {
   // before its list: it counts the trees whose copy is not what a patch at the draw would write (TreeVerifyCounts).
   // Leaves its compute root signature and pipeline bound; the caller restores the game's.
   void RecordTreeWind(ID3D12GraphicsCommandList* cmd, const TreeJob& job, bool first_in_list, bool verify = false);
-  // Counts a frame for the tree wind table; once per frame after its last tree draw (at the TAA). Leaves its compute
-  // root signature and pipeline bound.
-  void RecordFrameEnd(ID3D12GraphicsCommandList* cmd);
+  // Counts a frame for the tree wind table; once per frame after its last tree draw (at the TAA). Returns true when
+  // GPU commands were recorded (leaving the compute root signature and pipeline bound).
+  bool RecordFrameEnd(ID3D12GraphicsCommandList* cmd);
   // Development (remote "treebatch verify"): while on, RecordFrameEnd copies the tree frame counter and Verify's counts
   // for reading back. TreeVerifyCounts gives, as of a frame or two ago, the frame counter and then the totals of trees
   // checked, with last frame's entry, with a differing copy, of those with last frame's entry, with this frame's entry
@@ -115,10 +116,9 @@ class WindMotion {
 
   // Rasterizes the frame's streamed vegetation into `motion` (R16G16_FLOAT, in the all-shader-resource state) where its
   // depth matches `depth` (D32_FLOAT_S8X24 or D32_FLOAT, in the all-shader-resource state), then resets the streams.
-  // Binds its own descriptor heap, root signature, pipeline, targets, viewport and scissor; the caller restores the
-  // game's.
+  // Skips all GPU work if 0 draws streamed since the last resolve (setting `*ran = false`).
   bool Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth, uint32_t width,
-               uint32_t height, float encode_scale, float encode_bias);
+               uint32_t height, float encode_scale, float encode_bias, bool* ran = nullptr);
 
   // Development controls: a fixed time step for the previous pose (seconds, 0 = the game's FC_GlobalDt), skipping
   // the resolve draw (the streams are still reset), the relative depth tolerance of the resolve, using vertex-only
@@ -158,11 +158,13 @@ class WindMotion {
     bool skin = false;
   };
 
+  bool EnsureTreeResources();
   bool RootFor(uint64_t layout_key, const std::vector<RootParam>& layout, bool skin, Root* root);
   void BindTreeJob(ID3D12GraphicsCommandList* cmd, const TreeJob& job);
   ID3D12PipelineState* ResolvePipeline(DXGI_FORMAT dsv_format);
 
   ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
   bool ready_ = false;
   std::string status_ = "off";
   uint32_t capacity_ = 0;
@@ -186,6 +188,7 @@ class WindMotion {
   std::atomic<uint64_t> last_slot_{0};
   // Tree wind (tree_wind.hlsl): the frame counter and two tables (this frame's and last frame's tree wind entries,
   // UAV), and a ring of patched cbSpeedTreeWind copies (written as UAV, read as CBV).
+  std::mutex tree_init_mutex_;
   ID3D12RootSignature* tree_rs_ = nullptr;
   ID3D12PipelineState* tree_patch_pso_ = nullptr;
   ID3D12PipelineState* tree_verify_pso_ = nullptr;
@@ -196,6 +199,9 @@ class WindMotion {
   std::atomic<uint64_t> tree_ring_next_{0};  // bytes
   ID3D12Resource* tree_counts_ = nullptr;     // readback of the table header (TreeVerifyCounts)
   std::atomic<bool> tree_verify_{false}, tree_counts_copied_{false};
+  uint64_t last_tree_patches_ = 0;
+  int tree_clear_tail_ = 0;
+  std::atomic<uint64_t> frame_streamed_draws_{0};
   ID3D12Resource* debug_ = nullptr;    // readback: fill counters, first streamed vertices, last patched slot
   std::atomic<bool> debug_request_{false};
   std::atomic<bool> debug_captured_{false};

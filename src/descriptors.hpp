@@ -9,9 +9,11 @@
 #include <reshade.hpp>
 
 #include <concurrent_unordered_map.h>
-#include <concurrent_vector.h>
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,9 +31,15 @@ class __declspec(uuid("7d3f0a52-8b1e-4d6a-9c3e-2f5b8e4a1c07")) Descriptors {
   // Finds the heap slot holding the descriptor bound to `reg` (in register space `space`) for `stage`,
   // given the layout and the descriptor tables bound per root parameter (index = parameter).
   bool Find(reshade::api::device* device, reshade::api::pipeline_layout layout,
-            const std::vector<reshade::api::descriptor_table>& tables, reshade::api::shader_stage stage,
+            const reshade::api::descriptor_table* tables, size_t table_count, reshade::api::shader_stage stage,
             RegisterKind kind, uint32_t reg, uint32_t space, reshade::api::descriptor_heap* heap,
             uint32_t* offset) const;
+  bool Find(reshade::api::device* device, reshade::api::pipeline_layout layout,
+            const std::vector<reshade::api::descriptor_table>& tables, reshade::api::shader_stage stage,
+            RegisterKind kind, uint32_t reg, uint32_t space, reshade::api::descriptor_heap* heap,
+            uint32_t* offset) const {
+    return Find(device, layout, tables.data(), tables.size(), stage, kind, reg, space, heap, offset);
+  }
 
   reshade::api::resource_view View(reshade::api::descriptor_heap heap, uint32_t offset) const;
   // A root parameter as tracked: tables keep their ranges; root constants keep one range whose count is the number of
@@ -56,15 +64,32 @@ class __declspec(uuid("7d3f0a52-8b1e-4d6a-9c3e-2f5b8e4a1c07")) Descriptors {
   };
   struct Descriptor {
     reshade::api::descriptor_type type = reshade::api::descriptor_type::sampler;
-    reshade::api::resource_view view = {0};
-    reshade::api::buffer_range buffer = {};
+    union {
+      reshade::api::resource_view view;
+      reshade::api::buffer_range buffer;
+    };
+    Descriptor() : type(reshade::api::descriptor_type::sampler), buffer{} {}
   };
+  static_assert(std::is_trivially_copyable_v<Descriptor>);
+  static constexpr uint32_t kChunkShift = 10;
+  static constexpr uint32_t kChunkSize = 1u << kChunkShift;  // 1024 descriptors (32 KB per demand-paged chunk)
+  static constexpr uint32_t kMaxChunks = 4096;               // up to 4,194,304 descriptors per heap
+
   struct HeapData {
-    concurrency::concurrent_vector<Descriptor> descriptors;
+    std::unique_ptr<std::atomic<Descriptor*>[]> chunks;
+    uint32_t num_chunks = 0;  // 0 for non-CBV_SRV_UAV heaps (e.g. samplers)
+    uint32_t size = 0;
+    std::mutex alloc_mutex;
+    std::vector<std::unique_ptr<Descriptor[]>> chunk_storage;
   };
   struct HandleHash {
-    size_t operator()(uint64_t handle) const { return std::hash<uint64_t>()(handle); }
+    size_t operator()(uint64_t handle) const { return (handle >> 4) * 11400714819323198485ull; }
   };
+
+  HeapData* GetOrCreateHeap(reshade::api::device* device, reshade::api::descriptor_heap heap);
+  const HeapData* FindHeap(reshade::api::descriptor_heap heap) const;
+  static Descriptor* GetOrCreateChunk(HeapData* hd, uint32_t chunk_index);
+  static const Descriptor* FindChunk(const HeapData* hd, uint32_t chunk_index);
 
   static void OnInitDevice(reshade::api::device* device);
   static void OnDestroyDevice(reshade::api::device* device);
@@ -77,7 +102,9 @@ class __declspec(uuid("7d3f0a52-8b1e-4d6a-9c3e-2f5b8e4a1c07")) Descriptors {
   static bool OnUpdateDescriptorTables(reshade::api::device* device, uint32_t count,
                                        const reshade::api::descriptor_table_update* updates);
 
-  concurrency::concurrent_unordered_map<uint64_t, HeapData, HandleHash> heaps_;
+  concurrency::concurrent_unordered_map<uint64_t, HeapData*, HandleHash> heaps_;
+  std::mutex heaps_mutex_;
+  std::vector<std::unique_ptr<HeapData>> heaps_storage_;
   concurrency::concurrent_unordered_map<uint64_t, std::vector<Param>, HandleHash> layouts_;
 };
 

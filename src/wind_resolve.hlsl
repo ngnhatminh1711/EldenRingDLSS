@@ -15,7 +15,7 @@ cbuffer Params : register(b0) {
   float2 g_Scale;           // NDC delta to the game's encoding: (0.5 * width / height, -0.5) * FC_VelocityEncodeParam.x
   float g_Bias;             // FC_VelocityEncodeParam.y
   float g_DepthTolerance;   // relative
-  uint g_Capacity;          // vertices per stream buffer
+  uint g_Capacity;          // ArgsMain: vertices per stream buffer; PSMain: asfloat(g_Capacity) = 1 / g_ZScale
   float g_ZScale;           // 1 + g_DepthTolerance
 };
 
@@ -27,12 +27,7 @@ struct Vertex {
 
 Vertex VSMain(uint id : SV_VertexID) {
   Vertex v;
-  const uint count = min(min(g_Filled.Load(0), g_Filled.Load(16)) / 16, g_Capacity);
-  if (id >= count) {
-    v.position = float4(2, 2, 2, 1);  // outside the view volume, so the triangle is clipped away
-    v.prev = v.cur = 0;
-    return v;
-  }
+  // ArgsMain already clamped VertexCountPerInstance to min(filled0, filled1) / 16 <= g_Capacity.
   v.prev = g_Prev[id];
   v.cur = g_Cur[id];
   v.position = v.cur;
@@ -52,7 +47,7 @@ void ArgsMain() {
 
 float2 PSMain(Vertex v) : SV_Target {
   const float scene = g_Depth.Load(int3(v.position.xy, 0));
-  if (abs(scene - v.position.z / g_ZScale) > g_DepthTolerance * max(scene, 1e-7)) discard;
-  const float2 delta = v.cur.xy / v.cur.w - v.prev.xy / v.prev.w;
+  if (abs(scene - v.position.z * asfloat(g_Capacity)) > g_DepthTolerance * max(scene, 1e-7)) discard;
+  const float2 delta = v.cur.xy * rcp(v.cur.w) - v.prev.xy * rcp(v.prev.w);
   return delta * g_Scale + g_Bias;
 }

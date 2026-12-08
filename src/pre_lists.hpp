@@ -17,7 +17,7 @@ namespace erdlss {
 
 class PreLists {
  public:
-  static constexpr int kLists = 16;
+  static constexpr int kLists = 64;
 
   // Records `record(list, slot)` into one of the lists and executes it on `queue` (a direct queue). `slot` is the
   // list's index (0 to kLists - 1): scratch space per slot stays the recording's until the GPU is done with it. False

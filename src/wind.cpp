@@ -45,8 +45,68 @@ constexpr uint32_t kDebugFilled = 0, kDebugPrev = 256, kDebugCur = kDebugPrev + 
 
 }  // namespace
 
-bool WindMotion::Init(ID3D12Device* device, uint32_t capacity) {
+bool WindMotion::EnsureTreeResources() {
+  std::lock_guard lock(tree_init_mutex_);
+  if (tree_table_ != nullptr) return true;
+  if (device_ == nullptr) return false;
+  // Tree wind: wind, instance data and index offset as root CBVs, the index buffer as a root SRV, the table and the
+  // output copy as root UAVs, then the instance count, shader, table mask and window sizes as root constants.
+  D3D12_ROOT_PARAMETER tree_params[7] = {};
+  for (UINT i = 0; i < 3; ++i) {
+    tree_params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    tree_params[i].Descriptor = {i, 0};
+  }
+  tree_params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+  tree_params[3].Descriptor = {0, 0};
+  tree_params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  tree_params[4].Descriptor = {0, 0};
+  tree_params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  tree_params[5].Descriptor = {1, 0};
+  tree_params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  tree_params[6].Constants = {3, 0, kTreeArgCount};
+  const D3D12_ROOT_SIGNATURE_DESC tree_desc = {7, tree_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+  tree_rs_ = CreateRootSignature(device_, tree_desc);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC compute = {};
+  compute.pRootSignature = tree_rs_;
+  compute.CS = {kTreeWindPatchCs, sizeof(kTreeWindPatchCs)};
+  if (tree_rs_ == nullptr || FAILED(device_->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_patch_pso_)))) {
+    status_ = "tree wind pipeline creation failed";
+    return false;
+  }
+  compute.CS = {kTreeWindClearCs, sizeof(kTreeWindClearCs)};
+  if (FAILED(device_->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_clear_pso_)))) {
+    status_ = "tree wind pipeline creation failed";
+    return false;
+  }
+  compute.CS = {kTreeWindAdvanceCs, sizeof(kTreeWindAdvanceCs)};
+  if (FAILED(device_->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_advance_pso_)))) {
+    status_ = "tree wind pipeline creation failed";
+    return false;
+  }
+  compute.CS = {kTreeWindVerifyCs, sizeof(kTreeWindVerifyCs)};
+  if (FAILED(device_->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_verify_pso_)))) {
+    status_ = "tree wind pipeline creation failed";
+    return false;
+  }
+  tree_table_ = CreateBuffer(device_, kTreeTableSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  tree_ring_ = CreateBuffer(device_, kTreeRingSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+  tree_counts_ = CreateBuffer(device_, kTreeCounts, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (tree_table_ == nullptr || tree_ring_ == nullptr || tree_counts_ == nullptr) {
+    status_ = "tree wind buffer creation failed";
+    Release(tree_table_);
+    Release(tree_ring_);
+    Release(tree_counts_);
+    return false;
+  }
+  tree_table_->SetName(L"EldenRingDLSS tree wind table");
+  return true;
+}
+
+bool WindMotion::Init(ID3D12Device* device, uint32_t capacity, bool init_trees, SharedSrvRing* shared_ring) {
   device_ = device;
+  shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   capacity_ = capacity / 3 * 3;
 
   // Resolve: streamed vertices and fill counters as root SRVs, the depth through a table, encoding constants.
@@ -86,55 +146,7 @@ bool WindMotion::Init(ID3D12Device* device, uint32_t capacity) {
     status_ = "patch pipeline creation failed";
     return false;
   }
-
-  // Tree wind: wind, instance data and index offset as root CBVs, the index buffer as a root SRV, the table and the
-  // output copy as root UAVs, then the instance count, shader, table mask and window sizes as root constants.
-  D3D12_ROOT_PARAMETER tree_params[7] = {};
-  for (UINT i = 0; i < 3; ++i) {
-    tree_params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    tree_params[i].Descriptor = {i, 0};
-  }
-  tree_params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-  tree_params[3].Descriptor = {0, 0};
-  tree_params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-  tree_params[4].Descriptor = {0, 0};
-  tree_params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-  tree_params[5].Descriptor = {1, 0};
-  tree_params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  tree_params[6].Constants = {3, 0, kTreeArgCount};
-  const D3D12_ROOT_SIGNATURE_DESC tree_desc = {7, tree_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-  tree_rs_ = CreateRootSignature(device, tree_desc);
-  compute.pRootSignature = tree_rs_;
-  compute.CS = {kTreeWindPatchCs, sizeof(kTreeWindPatchCs)};
-  if (tree_rs_ == nullptr || FAILED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_patch_pso_)))) {
-    status_ = "tree wind pipeline creation failed";
-    return false;
-  }
-  compute.CS = {kTreeWindClearCs, sizeof(kTreeWindClearCs)};
-  if (FAILED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_clear_pso_)))) {
-    status_ = "tree wind pipeline creation failed";
-    return false;
-  }
-  compute.CS = {kTreeWindAdvanceCs, sizeof(kTreeWindAdvanceCs)};
-  if (FAILED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_advance_pso_)))) {
-    status_ = "tree wind pipeline creation failed";
-    return false;
-  }
-  compute.CS = {kTreeWindVerifyCs, sizeof(kTreeWindVerifyCs)};
-  if (FAILED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&tree_verify_pso_)))) {
-    status_ = "tree wind pipeline creation failed";
-    return false;
-  }
-  tree_table_ = CreateBuffer(device, kTreeTableSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
-                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  tree_ring_ = CreateBuffer(device, kTreeRingSize, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
-                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-  tree_counts_ = CreateBuffer(device, kTreeCounts, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-  if (tree_table_ == nullptr || tree_ring_ == nullptr || tree_counts_ == nullptr) {
-    status_ = "tree wind buffer creation failed";
-    return false;
-  }
-  tree_table_->SetName(L"EldenRingDLSS tree wind table");
+  if (init_trees && !EnsureTreeResources()) return false;
 
   // Resolve arguments: the fill counters as a root SRV (t2), the arguments as a root UAV, the resolve's constants.
   D3D12_ROOT_PARAMETER args_params[3] = {};
@@ -180,9 +192,11 @@ bool WindMotion::Init(ID3D12Device* device, uint32_t capacity) {
   std::memset(mapped, 0, 256);
   zeros_->Unmap(0, nullptr);
 
-  D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kResolveSlots,
-                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-  if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_)))) return false;
+  D3D12_DESCRIPTOR_HEAP_DESC heap = {};
+  if (shared_ring_ == nullptr) {
+    heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kResolveSlots, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_)))) return false;
+  }
   heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kResolveSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
   if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtv_heap_)))) return false;
   heap = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, kResolveSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -235,10 +249,14 @@ void WindMotion::Shutdown() {
   Release(tree_ring_);
   Release(tree_counts_);
   tree_counts_copied_ = false;
+  last_tree_patches_ = 0;
+  tree_clear_tail_ = 0;
+  frame_streamed_draws_.store(0, std::memory_order_relaxed);
   Release(srv_heap_);
   Release(rtv_heap_);
   Release(dsv_heap_);
   Release(resolve_rs_);
+  shared_ring_ = nullptr;
   device_ = nullptr;
   status_ = "off";
 }
@@ -371,12 +389,11 @@ bool WindMotion::AddPipeline(uint64_t pipeline, const std::string& name, uint64_
   vs_only.IBStripCutValue = desc.IBStripCutValue;
   vs_only.PrimitiveTopologyType = desc.PrimitiveTopologyType;
   vs_only.SampleDesc.Count = 1;
-  for (UINT slot = 0; slot < 2; ++slot) {
-    const D3D12_SO_DECLARATION_ENTRY entry = {0, "SV_Position", 0, 0, 4, static_cast<BYTE>(slot)};
+  // Previous-pose vertex-only pass (slot 0).
+  {
+    const D3D12_SO_DECLARATION_ENTRY entry = {0, "SV_Position", 0, 0, 4, 0};
     vs_only.StreamOutput = {&entry, 1, strides, 2, D3D12_SO_NO_RASTERIZED_STREAM};
-    ID3D12PipelineState*& pso = slot == 0 ? psos.prev : psos.cur;
-    if (FAILED(device_->CreateGraphicsPipelineState(&vs_only, IID_PPV_ARGS(&pso)))) {
-      Release(psos.prev);
+    if (FAILED(device_->CreateGraphicsPipelineState(&vs_only, IID_PPV_ARGS(&psos.prev)))) {
       status_ = "stream-output pipeline creation failed for " + name;
       return false;
     }
@@ -390,6 +407,17 @@ bool WindMotion::AddPipeline(uint64_t pipeline, const std::string& name, uint64_
     if (FAILED(device_->CreateGraphicsPipelineState(&full, IID_PPV_ARGS(&psos.full)))) {
       psos.full = nullptr;
       status_ = "full pipeline copy failed for " + name + " (using a vertex-only pass)";
+    }
+  }
+  // Only build the separate current-pose vertex-only PSO when `full` is unavailable or disabled.
+  if (psos.full == nullptr || !full_draw_.load(std::memory_order_relaxed)) {
+    const D3D12_SO_DECLARATION_ENTRY entry = {0, "SV_Position", 0, 0, 4, 1};
+    vs_only.StreamOutput = {&entry, 1, strides, 2, D3D12_SO_NO_RASTERIZED_STREAM};
+    if (FAILED(device_->CreateGraphicsPipelineState(&vs_only, IID_PPV_ARGS(&psos.cur)))) {
+      Release(psos.prev);
+      Release(psos.full);
+      status_ = "stream-output pipeline creation failed for " + name;
+      return false;
     }
   }
   std::unique_lock lock(pipelines_mutex_);
@@ -479,6 +507,7 @@ bool WindMotion::PrepareTreeJob(D3D12_GPU_VIRTUAL_ADDRESS wind, uint32_t wind_si
   if (size == 0 || size > 65536 || instance_count == 0 || instance_count > 65535 || instance_slots == 0 ||
       index_entries == 0)
     return false;
+  if (tree_ring_ == nullptr && !EnsureTreeResources()) return false;
   uint64_t offset = tree_ring_next_.fetch_add(size);
   if (offset % kTreeRingSize + size > kTreeRingSize) offset = tree_ring_next_.fetch_add(size);  // skip the wrap
   job->wind = wind;
@@ -545,7 +574,16 @@ void WindMotion::RecordTreeWind(ID3D12GraphicsCommandList* cmd, const TreeJob& j
   if (!verify) ++tree_patches_;
 }
 
-void WindMotion::RecordFrameEnd(ID3D12GraphicsCommandList* cmd) {
+bool WindMotion::RecordFrameEnd(ID3D12GraphicsCommandList* cmd) {
+  if (tree_table_ == nullptr) return false;
+  const uint64_t patches = tree_patches_.load(std::memory_order_relaxed);
+  if (patches != last_tree_patches_) {
+    last_tree_patches_ = patches;
+    tree_clear_tail_ = 2;  // clear both parity tables across 2 frames after trees stop drawing
+  }
+  const bool verify = tree_verify_.load(std::memory_order_relaxed);
+  if (tree_clear_tail_ == 0 && !verify) return false;
+  if (tree_clear_tail_ > 0) --tree_clear_tail_;
   Marker(cmd, L"ERDLSS tree frame end");
   D3D12_RESOURCE_BARRIER uav = {};
   uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -561,7 +599,7 @@ void WindMotion::RecordFrameEnd(ID3D12GraphicsCommandList* cmd) {
   cmd->SetPipelineState(tree_advance_pso_);  // ... and move on to it
   cmd->Dispatch(1, 1, 1);
   cmd->ResourceBarrier(1, &uav);
-  if (tree_verify_.load()) {  // development: the frame counter and Verify's counts for TreeVerifyCounts
+  if (verify) {  // development: the frame counter and Verify's counts for TreeVerifyCounts
     D3D12_RESOURCE_BARRIER copy =
         Transition(tree_table_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     cmd->ResourceBarrier(1, &copy);
@@ -570,6 +608,7 @@ void WindMotion::RecordFrameEnd(ID3D12GraphicsCommandList* cmd) {
     cmd->ResourceBarrier(1, &copy);
     tree_counts_copied_ = true;
   }
+  return true;
 }
 
 bool WindMotion::TreeVerifyCounts(uint32_t counts[7]) {
@@ -623,7 +662,7 @@ bool WindMotion::RecordStreams(ID3D12GraphicsCommandList* cmd, uint64_t pipeline
   if (wind_bound) cmd->SetGraphicsRootConstantBufferView(psos.root.wind_param, prev_wind != 0 ? prev_wind : wind);
   if (bones_bound) cmd->SetGraphicsRootConstantBufferView(psos.root.bones_param, prev_bones);
   cmd->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
-  const bool full = psos.full != nullptr && full_draw_.load();
+  const bool full = psos.full != nullptr && (full_draw_.load(std::memory_order_relaxed) || psos.cur == nullptr);
   Marker(cmd, psos.skin ? L"ERDLSS npc stream current" : L"ERDLSS wind stream current");
   cmd->SetPipelineState(full ? psos.full : psos.cur);
   cmd->SetGraphicsRootConstantBufferView(psos.root.scene_param, scene);
@@ -632,6 +671,7 @@ bool WindMotion::RecordStreams(ID3D12GraphicsCommandList* cmd, uint64_t pipeline
   if (bones_bound) cmd->SetGraphicsRootConstantBufferView(psos.root.bones_param, bones);
   cmd->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
   ++streamed_draws_;
+  frame_streamed_draws_.fetch_add(1, std::memory_order_relaxed);
   if (psos.skin) ++skin_draws_;
   if (full) ++replaced_draws_;
   streamed_vertices_ += static_cast<uint64_t>(index_count) * instance_count;
@@ -666,7 +706,11 @@ ID3D12PipelineState* WindMotion::ResolvePipeline(DXGI_FORMAT dsv_format) {
 }
 
 bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth,
-                         uint32_t width, uint32_t height, float encode_scale, float encode_bias) {
+                         uint32_t width, uint32_t height, float encode_scale, float encode_bias, bool* ran) {
+  if (ran != nullptr) *ran = false;
+  if (frame_streamed_draws_.exchange(0, std::memory_order_relaxed) == 0 &&
+      !debug_request_.load(std::memory_order_relaxed))
+    return true;
   const D3D12_RESOURCE_DESC dd = depth->GetDesc();
   DXGI_FORMAT srv_format, dsv_format;
   D3D12_DSV_FLAGS dsv_flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
@@ -682,19 +726,28 @@ bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion,
   }
   ID3D12PipelineState* const pso = ResolvePipeline(dsv_format);
   if (pso == nullptr) return false;
+  if (ran != nullptr) *ran = true;
   Marker(cmd, L"ERDLSS stream resolve");
 
   const uint32_t slot = resolve_count_++ % kResolveSlots;
+  SharedSrvRing::Allocation alloc;
+  if (shared_ring_ != nullptr) {
+    alloc = shared_ring_->Allocate(1);
+  } else {
+    alloc.heap = srv_heap_;
+    alloc.increment = srv_increment_;
+    alloc.cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+    alloc.cpu.ptr += static_cast<SIZE_T>(slot) * srv_increment_;
+    alloc.gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    alloc.gpu.ptr += static_cast<UINT64>(slot) * srv_increment_;
+  }
+  if (alloc.heap == nullptr) return false;
   D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
   srv.Format = srv_format;
   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   srv.Texture2D.MipLevels = 1;
-  D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
-  srv_cpu.ptr += static_cast<SIZE_T>(slot) * srv_increment_;
-  device_->CreateShaderResourceView(depth, &srv, srv_cpu);
-  D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
-  srv_gpu.ptr += static_cast<UINT64>(slot) * srv_increment_;
+  device_->CreateShaderResourceView(depth, &srv, alloc.cpu);
   D3D12_RENDER_TARGET_VIEW_DESC rtv = {};
   rtv.Format = DXGI_FORMAT_R16G16_FLOAT;
   rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -732,19 +785,21 @@ bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion,
   cmd->ResourceBarrier(1, &args_ready);
 
   const float tolerance = depth_tolerance_.load();
-  cmd->SetDescriptorHeaps(1, &srv_heap_);
+  cmd->SetDescriptorHeaps(1, &alloc.heap);
   cmd->SetGraphicsRootSignature(resolve_rs_);
   cmd->SetPipelineState(pso);
   cmd->SetGraphicsRootShaderResourceView(0, prev_->GetGPUVirtualAddress());
   cmd->SetGraphicsRootShaderResourceView(1, cur_->GetGPUVirtualAddress());
   cmd->SetGraphicsRootShaderResourceView(2, filled_->GetGPUVirtualAddress());
-  cmd->SetGraphicsRootDescriptorTable(3, srv_gpu);
-  const float constants[4] = {encode_scale * 0.5f * static_cast<float>(width) / static_cast<float>(height),
-                              -0.5f * encode_scale, encode_bias, tolerance};
-  cmd->SetGraphicsRoot32BitConstants(4, 4, constants, 0);
-  cmd->SetGraphicsRoot32BitConstant(4, capacity_, 4);
+  cmd->SetGraphicsRootDescriptorTable(3, alloc.gpu);
   const float z_scale = 1.0f + tolerance;  // pulls fragments forward so the depth test keeps near matches
-  cmd->SetGraphicsRoot32BitConstants(4, 1, &z_scale, 5);
+  const float constants[6] = {encode_scale * 0.5f * static_cast<float>(width) / static_cast<float>(height),
+                              -0.5f * encode_scale,
+                              encode_bias,
+                              tolerance,
+                              1.0f / z_scale,  // g_Capacity slot holds 1/z_scale for PSMain (ArgsMain already clamped)
+                              z_scale};
+  cmd->SetGraphicsRoot32BitConstants(4, 6, constants, 0);
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   cmd->OMSetRenderTargets(1, &rtv_cpu, FALSE, &dsv_cpu);
   const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
