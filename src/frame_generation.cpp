@@ -660,6 +660,8 @@ void FrameGeneration::Shutdown() {
     g_queues.clear();  // Streamline's queue proxies are left alone (their count stays above zero)
   }
   std::lock_guard lock(state_mutex_);
+  generating_.store(false, std::memory_order_relaxed);
+  presented_multiplier_.store(1, std::memory_order_relaxed);
   status_ = "shut down";
   state_text_.clear();
 }
@@ -1031,6 +1033,7 @@ void FrameGeneration::BeforePresent() {
       if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
         max_generated_ = std::max(1u, state.numFramesToGenerateMax);
         dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+        presented_multiplier_.store(std::max(1u, state.numFramesActuallyPresented), std::memory_order_relaxed);
       }
     }
     // Generated frames need this frame's camera, depth and motion and its image without the UI; without them (menus,
@@ -1062,6 +1065,8 @@ void FrameGeneration::BeforePresent() {
       const sl::Result r = g_sl.dlssg_options(kViewport, options);
       if (r == sl::Result::eOk) {
         applied_mode_ = effective;
+        generating_.store(effective != 0, std::memory_order_relaxed);
+        if (effective == 0) presented_multiplier_.store(1, std::memory_order_relaxed);
       } else {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
@@ -1098,6 +1103,7 @@ void FrameGeneration::AfterPresent() {
       if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
         max_generated_ = std::max(1u, state.numFramesToGenerateMax);
         dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+        presented_multiplier_.store(std::max(1u, state.numFramesActuallyPresented), std::memory_order_relaxed);
         // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
         char text[256];
         std::snprintf(text, sizeof(text),

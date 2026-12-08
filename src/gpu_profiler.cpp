@@ -175,4 +175,59 @@ std::string GpuProfiler::Write(const std::filesystem::path& dir) {
   return status;
 }
 
+std::string GpuProfiler::Summarize(std::vector<PassSummary>* out, size_t max_entries) {
+  std::lock_guard lock(mutex_);
+  armed_ = false;
+  if (out != nullptr) out->clear();
+  if (readback_ == nullptr || used_ == 0) return "no timestamps recorded";
+  void* mapped = nullptr;
+  const D3D12_RANGE range = {0, used_ * 8ull};
+  if (FAILED(readback_->Map(0, &range, &mapped))) return "readback map failed";
+  std::vector<uint64_t> ticks(used_);
+  std::memcpy(ticks.data(), mapped, used_ * 8ull);
+  const D3D12_RANGE none = {0, 0};
+  readback_->Unmap(0, &none);
+  const double ms_per_tick = 1e3 / static_cast<double>(std::max<uint64_t>(1, frequency_.load()));
+
+  std::map<std::pair<uint64_t, uint32_t>, size_t> by_list;
+  for (size_t i = 0; i < records_.size(); ++i) by_list[{records_[i].generation, records_[i].order}] = i;
+
+  std::unordered_map<uint64_t, uint32_t> frames_seen;
+  struct Acc {
+    double total_ms = 0.0;
+    uint32_t calls = 0;
+  };
+  std::unordered_map<std::string, Acc> totals;
+  uint32_t segments = 0;
+  for (auto it = by_list.begin(); it != by_list.end(); ++it) {
+    const Record& r = records_[it->second];
+    const auto next = std::next(it);
+    if (r.label == "<end>" || next == by_list.end() || next->first.first != it->first.first) continue;
+    const Record& n = records_[next->second];
+    const uint64_t t0 = ticks[r.query], t1 = ticks[n.query];
+    if (t0 == 0 || t1 < t0) continue;
+    frames_seen[r.frame] = 1;
+    // Group by pass name before " (" so repeated render-target handles aggregate cleanly.
+    std::string key = r.label;
+    if (const size_t paren = key.find(" ("); paren != std::string::npos) key.resize(paren);
+    Acc& a = totals[key];
+    a.total_ms += (t1 - t0) * ms_per_tick;
+    ++a.calls;
+    ++segments;
+  }
+  const double frame_count = static_cast<double>(std::max<size_t>(1, frames_seen.size()));
+  if (out != nullptr) {
+    out->reserve(totals.size());
+    for (const auto& [label, acc] : totals)
+      out->push_back({label, acc.total_ms / frame_count, static_cast<double>(acc.calls) / frame_count});
+    std::sort(out->begin(), out->end(), [](const PassSummary& a, const PassSummary& b) { return a.avg_ms > b.avg_ms; });
+    if (max_entries > 0 && out->size() > max_entries) out->resize(max_entries);
+  }
+  char status[192];
+  std::snprintf(status, sizeof(status), "%zu frames, %u segments (%u dropped)", frames_seen.size(), segments, dropped_);
+  records_.clear();
+  lists_.clear();
+  return status;
+}
+
 }  // namespace erdlss

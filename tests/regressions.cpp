@@ -928,6 +928,45 @@ void CheckGameExe(const std::wstring& path) {
   std::printf("game executable checked: TAA filter vtable at +0x%llX, resolution scale pattern found\n",
               static_cast<unsigned long long>(vtable - reinterpret_cast<uintptr_t>(module)));
 }
+void CheckTelemetryAndVramGuard() {
+  erdlss::FrameTimeTracker ft;
+  for (int i = 0; i < 100; ++i) ft.Push(10.0f);  // 100 FPS
+  ft.Push(25.0f);                                // 1 slow frame (40 FPS)
+  ft.Recompute();
+  Check(ft.count == 101, "tracker must record 101 samples");
+  Check(ft.avg_fps > 97.0f && ft.avg_fps < 99.5f, "avg FPS should reflect 100x10ms + 1x25ms");
+  Check(ft.low1_fps > 55.0f && ft.low1_fps < 58.0f, "1% low of 101 samples averages the slowest 2 frames (17.5 ms)");
+
+  // Wrap-around chronological ordering test (> 120 samples).
+  for (int i = 0; i < 50; ++i) ft.Push(5.0f + static_cast<float>(i) * 0.1f);
+  float ordered[erdlss::FrameTimeTracker::kHistory] = {};
+  const size_t n = ft.CopyOrdered(ordered, erdlss::FrameTimeTracker::kHistory);
+  Check(n == erdlss::FrameTimeTracker::kHistory, "wrapped ring buffer must return full history");
+  Check(std::fabs(ordered[n - 1] - 9.9f) < 0.01f, "newest sample must sit at the tail of CopyOrdered");
+  Check(std::fabs(ordered[n - 50] - 5.0f) < 0.01f, "chronological ordering must match insertion order across wrap");
+
+  // VRAM Guard hysteresis state machine test.
+  erdlss::VramGuardState guard;
+  Check(guard.Update(true, 95.0f, 92, 1000) == 0 && !guard.paused, "brief VRAM spike must not trip immediately");
+  Check(guard.Update(true, 95.0f, 92, 2500) == 0 && !guard.paused, "spike shorter than 2s must not trip");
+  Check(guard.Update(true, 95.0f, 92, 3000) == +1 && guard.paused, "sustained >=2s high VRAM must pause water SSR");
+  Check(guard.Update(true, 90.0f, 92, 9000) == 0 && guard.paused, "hysteresis band (90% > 86%) must stay paused");
+  Check(guard.Update(true, 85.0f, 92, 10000) == 0 && guard.paused, "brief drop below low mark must wait 3s");
+  Check(guard.Update(true, 85.0f, 92, 13000) == -1 && !guard.paused, "sustained >=3s low VRAM must resume water SSR");
+  Check(guard.Update(true, 95.0f, 92, 20000) == 0 && guard.Update(true, 95.0f, 92, 22000) == +1,
+        "VRAM Guard must be able to re-trip");
+  Check(guard.Update(false, 95.0f, 92, 23000) == -1 && !guard.paused, "disabling VRAM Guard must resume immediately");
+
+  // SsrWanted must respect g_vram_guard_ssr_paused without mutating config.water_reflections.
+  g_config.enabled = true;
+  g_config.water_reflections = true;
+  g_config.render_scale = 0.71f;
+  g_vram_guard_ssr_paused = false;
+  Check(SsrWanted(), "SsrWanted should be true when enabled and upscaling");
+  g_vram_guard_ssr_paused = true;
+  Check(!SsrWanted() && g_config.water_reflections, "VRAM Guard pause must suppress SsrWanted without mutating config");
+  g_vram_guard_ssr_paused = false;
+}
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -936,6 +975,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckResourceDestruction();
     CheckScaleTransitions();
     CheckLiveBlur();
+    CheckTelemetryAndVramGuard();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--gpu") CheckGpuWrappers(fs::absolute(argv[2]).wstring());
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--stretch") CheckStretchAndBlur();

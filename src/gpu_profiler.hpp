@@ -54,6 +54,15 @@ class GpuProfiler {
   // ... then writes the CSV into `dir` and disarms. Returns a status line.
   std::string Write(const std::filesystem::path& dir);
 
+  // Summarizes the captured timestamps by pass label (average ms/frame and calls/frame) and disarms, without writing
+  // a CSV file. Used by the in-overlay GPU profiler viewer.
+  struct PassSummary {
+    std::string label;
+    double avg_ms = 0.0;
+    double calls_per_frame = 0.0;
+  };
+  std::string Summarize(std::vector<PassSummary>* out, size_t max_entries = 20);
+
  private:
   struct Record {
     ID3D12GraphicsCommandList* list;

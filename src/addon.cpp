@@ -9,6 +9,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 
 #define ImTextureID ImU64
 #include <imgui.h>
@@ -49,6 +50,7 @@
 #include "state_tracking.hpp"
 #include "stretch.hpp"
 #include "taa_jitter.hpp"
+#include "telemetry.hpp"
 #include "kVegetationMaskCs.h"
 #include "gpu_profiler.hpp"
 #include "object_blur.hpp"
@@ -278,11 +280,52 @@ struct Config {
   bool flip_motion = false;
   bool use_depth_copy = false;
   bool remote_control = false;  // dev remote.txt polling (off by default to avoid periodic filesystem syscalls)
+  // UI / QoL: floating performance HUD, on-screen toasts, customizable hotkeys, and optional VRAM Guard.
+  int hud_toggle_key = VK_F10;
+  int fg_toggle_key = VK_F11;
+  int scale_cycle_key = 0;  // 0 = disabled
+  bool show_hud = false;
+  int hud_corner = 0;  // 0: top-left, 1: top-right, 2: bottom-left, 3: bottom-right
+  bool hud_graph = true;
+  float hud_opacity = 0.68f;
+  bool show_toasts = true;
+  bool vram_guard = false;
+  int vram_guard_pct = 92;
 };
 
 constexpr float kMinRenderScale = 0.33f;
 
 Config g_config;
+int g_last_fg_mode = 2;  // remembered non-zero Frame Generation mode for live F11 toggle
+
+// Telemetry, DXGI VRAM monitor, VRAM Guard, Toast notifications, and in-UI GPU profiler state.
+std::mutex g_dxgi_mutex;
+IDXGIAdapter3* g_dxgi_adapter = nullptr;
+
+std::mutex g_telemetry_mutex;
+erdlss::FrameTimeTracker g_ft_tracker;
+uint64_t g_vram_usage_bytes = 0;
+uint64_t g_vram_budget_bytes = 0;
+float g_vram_pct = 0.0f;
+erdlss::VramGuardState g_vram_guard;
+std::atomic<bool> g_vram_guard_ssr_paused{false};
+std::atomic<uint64_t> g_overlay_last_ms{0};  // updated while the ReShade settings panel is open
+
+struct ToastState {
+  std::mutex mutex;
+  std::string message;
+  uint64_t start_ms = 0;
+  static constexpr uint64_t kDurationMs = 2200;
+  static constexpr uint64_t kFadeMs = 450;
+};
+ToastState g_toast;
+std::atomic<uint64_t> g_toast_until_ms{0};
+
+std::atomic<bool> g_ui_profile_request{false};
+std::atomic<bool> g_ui_profile_running{false};
+std::mutex g_ui_profile_mutex;
+std::string g_ui_profile_status;
+std::vector<erdlss::GpuProfiler::PassSummary> g_ui_profile_passes;
 fs::path g_addon_dir;
 fs::path g_ini_path;
 
@@ -716,6 +759,23 @@ void SetObjectBlur(bool enabled) {
   if (enabled) g_track_resource_states = true;
   g_config.object_blur = enabled;
 }
+
+void SetRenderScale(float scale) {
+  g_rr_active = false;
+  g_config.render_scale = std::clamp(scale, kMinRenderScale, 1.0f);
+  if (g_config.render_scale < 1.0f) g_track_resource_states = true;
+}
+
+void ShowToast(std::string message) {
+  if (!g_config.show_toasts || message.empty()) return;
+  const uint64_t now = GetTickCount64();
+  {
+    std::lock_guard lock(g_toast.mutex);
+    g_toast.message = std::move(message);
+    g_toast.start_ms = now;
+  }
+  g_toast_until_ms.store(now + ToastState::kDurationMs, std::memory_order_relaxed);
+}
 std::mutex g_rt_ao_mutex;
 resource g_rt_ao_copy = {0};                  // the shadow output copied after our dispatch, under g_rt_ao_mutex
 std::atomic<uint64_t> g_rt_ao_copy_frame{0};  // frame of the last copy + 1 (0: none)
@@ -776,6 +836,17 @@ void LoadConfig() {
   g_config.flip_motion = ReadInt(L"FlipMotion", 0) != 0;
   g_config.use_depth_copy = ReadInt(L"UseDepthCopy", 0) != 0;
   g_config.remote_control = ReadInt(L"RemoteControl", 0) != 0;
+  g_config.hud_toggle_key = ReadInt(L"HudToggleKey", VK_F10);
+  g_config.fg_toggle_key = ReadInt(L"FgToggleKey", VK_F11);
+  g_config.scale_cycle_key = ReadInt(L"ScaleCycleKey", 0);
+  g_config.show_hud = ReadInt(L"ShowHud", 0) != 0;
+  g_config.hud_corner = std::clamp(ReadInt(L"HudCorner", 0), 0, 3);
+  g_config.hud_graph = ReadInt(L"HudGraph", 1) != 0;
+  g_config.hud_opacity = std::clamp(ReadFloat(L"HudOpacity", 0.68f), 0.15f, 0.95f);
+  g_config.show_toasts = ReadInt(L"ShowToasts", 1) != 0;
+  g_config.vram_guard = ReadInt(L"VramGuard", 0) != 0;
+  g_config.vram_guard_pct = std::clamp(ReadInt(L"VramGuardPercent", 92), 80, 98);
+  if (g_config.frame_generation != 0) g_last_fg_mode = g_config.frame_generation;
   g_track_resource_states = g_config.render_scale < 1.0f || g_config.object_blur || g_config.frame_generation != 0;
 }
 
@@ -806,6 +877,17 @@ void SaveConfig() {
   WriteInt(L"FlipJitterY", g_config.flip_jitter_y);
   WriteInt(L"FlipMotion", g_config.flip_motion);
   WriteInt(L"UseDepthCopy", g_config.use_depth_copy);
+  WriteInt(L"RemoteControl", g_config.remote_control);
+  WriteInt(L"HudToggleKey", g_config.hud_toggle_key);
+  WriteInt(L"FgToggleKey", g_config.fg_toggle_key);
+  WriteInt(L"ScaleCycleKey", g_config.scale_cycle_key);
+  WriteInt(L"ShowHud", g_config.show_hud);
+  WriteInt(L"HudCorner", g_config.hud_corner);
+  WriteInt(L"HudGraph", g_config.hud_graph);
+  WriteFloat(L"HudOpacity", g_config.hud_opacity);
+  WriteInt(L"ShowToasts", g_config.show_toasts);
+  WriteInt(L"VramGuard", g_config.vram_guard);
+  WriteInt(L"VramGuardPercent", g_config.vram_guard_pct);
 }
 
 // --- Pass detection ----------------------------------------------------------------------------------------
@@ -2505,6 +2587,17 @@ void OnInitDevice(device* dev) {
   g_device = dev;
   auto* const native = reinterpret_cast<ID3D12Device*>(dev->get_native());
   g_shared_srv_ring.Init(native);
+  {
+    IDXGIFactory4* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+      IDXGIAdapter3* adapter = nullptr;
+      if (SUCCEEDED(factory->EnumAdapterByLuid(native->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
+        std::lock_guard dxgi_lock(g_dxgi_mutex);
+        g_dxgi_adapter = adapter;
+      }
+      factory->Release();
+    }
+  }
   if (g_rt_shadow_raygen.load(std::memory_order_relaxed) > 0 && !erdlss::rt_pipeline::InstallHook(native))
     Log(reshade::log::level::warning, "Could not hook CreateStateObject; the shadow ray generation shaders are off.");
   StartFrameGeneration(native);
@@ -2577,7 +2670,17 @@ void OnDestroyDevice(device* dev) {
   g_stretch.Shutdown();
   g_ao_upscale.Shutdown();
   g_profiler.Shutdown();
+  erdlss::g_marker_hook = nullptr;
+  g_ui_profile_running = false;
+  g_ui_profile_request = false;
   g_predicates.Shutdown();
+  {
+    std::lock_guard dxgi_lock(g_dxgi_mutex);
+    if (g_dxgi_adapter != nullptr) {
+      g_dxgi_adapter->Release();
+      g_dxgi_adapter = nullptr;
+    }
+  }
   {
     std::lock_guard ssr_lock(g_ssr_mutex);
     g_ssr_chain = false;
@@ -4390,7 +4493,10 @@ void LogPass(command_list* cmd_list, const CmdData& data) {
 bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg, uint32_t offset, void* out,
                         uint32_t size);
 
-bool SsrWanted() { return g_config.water_reflections && g_config.enabled && g_config.render_scale < 0.99f; }
+bool SsrWanted() {
+  return g_config.water_reflections && !g_vram_guard_ssr_paused.load(std::memory_order_relaxed) && g_config.enabled &&
+         g_config.render_scale < 0.99f;
+}
 
 // The water's reflection passes and lit draws come before the TAA: they run in lists before it and in lists decided
 // at submission (`dual`), which nearly always land before it. The water's lit draws sometimes record in a list whose
@@ -6208,17 +6314,123 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   LARGE_INTEGER now;
   QueryPerformanceCounter(&now);
   if (frequency.QuadPart == 0) QueryPerformanceFrequency(&frequency);
-  if (last.QuadPart != 0)
-    g_frame_time_ms = static_cast<float>(1000.0 * (now.QuadPart - last.QuadPart) / frequency.QuadPart);
+  float dt_ms = 0.0f;
+  if (last.QuadPart != 0) {
+    dt_ms = static_cast<float>(1000.0 * (now.QuadPart - last.QuadPart) / frequency.QuadPart);
+    g_frame_time_ms = dt_ms;
+  }
   last = now;
 
-  // Not with Alt, Ctrl or Shift held: Alt+F9 is the NVIDIA App's record shortcut.
+  // Lightweight telemetry & DXGI VRAM monitor:
+  // Frame-time push is 3 instructions; stats recompute (250 ms) and DXGI VRAM query (500 ms) only run when needed.
+  const uint64_t now_ms = GetTickCount64();
+  const bool overlay_recent = now_ms < g_overlay_last_ms.load(std::memory_order_relaxed) + 1500;
+  const bool need_telemetry = g_config.show_hud || overlay_recent;
+  const bool need_vram = need_telemetry || g_config.vram_guard;
+  static uint64_t last_stats_ms = 0;
+  static uint64_t last_vram_ms = 0;
+  if (dt_ms > 0.0f && need_telemetry) {
+    std::lock_guard lock(g_telemetry_mutex);
+    g_ft_tracker.Push(dt_ms);
+    if (now_ms >= last_stats_ms + 250) {
+      g_ft_tracker.Recompute();
+      last_stats_ms = now_ms;
+    }
+  }
+  if (need_vram && now_ms >= last_vram_ms + 500) {
+    last_vram_ms = now_ms;
+    DXGI_QUERY_VIDEO_MEMORY_INFO mem_info = {};
+    bool have_vram = false;
+    {
+      std::lock_guard dxgi_lock(g_dxgi_mutex);
+      if (g_dxgi_adapter != nullptr &&
+          SUCCEEDED(g_dxgi_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem_info))) {
+        have_vram = true;
+      }
+    }
+    if (have_vram) {
+      const float pct = mem_info.Budget > 0
+                            ? 100.0f * static_cast<float>(mem_info.CurrentUsage) / static_cast<float>(mem_info.Budget)
+                            : 0.0f;
+      int guard_delta = 0;
+      {
+        std::lock_guard lock(g_telemetry_mutex);
+        g_vram_usage_bytes = mem_info.CurrentUsage;
+        g_vram_budget_bytes = mem_info.Budget;
+        g_vram_pct = pct;
+        guard_delta = g_vram_guard.Update(g_config.vram_guard, pct, g_config.vram_guard_pct, now_ms);
+      }
+      if (guard_delta != 0) {
+        g_vram_guard_ssr_paused.store(guard_delta > 0, std::memory_order_relaxed);
+        if (guard_delta > 0) {
+          Log(reshade::log::level::info, "VRAM Guard: high VRAM usage, temporarily pausing native water reflections.");
+          ShowToast("VRAM Guard: Water Reflections paused (high VRAM)");
+        } else {
+          Log(reshade::log::level::info, "VRAM Guard: VRAM recovered, resuming native water reflections.");
+          ShowToast("VRAM Guard: Water Reflections resumed");
+        }
+      }
+    }
+  } else if (!g_config.vram_guard && g_vram_guard_ssr_paused.load(std::memory_order_relaxed)) {
+    std::lock_guard lock(g_telemetry_mutex);
+    g_vram_guard.Update(false, 0.0f, g_config.vram_guard_pct, now_ms);
+    g_vram_guard_ssr_paused.store(false, std::memory_order_relaxed);
+  }
+
+  // Hotkeys (ignored while Alt, Ctrl or Shift is held so Alt+F9 NVIDIA App recording etc. never collide).
   const bool modifier =
       ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
-  if (KeyPressed(g_config.toggle_key) && !modifier) {
-    SetDlssEnabled(!g_config.enabled);
-    SaveConfig();
-    Log(reshade::log::level::info, g_config.enabled ? "DLSS on." : "DLSS off (game TAA).");
+  if (!modifier) {
+    if (KeyPressed(g_config.toggle_key)) {
+      SetDlssEnabled(!g_config.enabled);
+      SaveConfig();
+      Log(reshade::log::level::info, g_config.enabled ? "DLSS on." : "DLSS off (game TAA).");
+      ShowToast(g_config.enabled ? "DLSS: ON" : "DLSS: OFF (Game TAA)");
+    }
+    if (KeyPressed(g_config.hud_toggle_key)) {
+      g_config.show_hud = !g_config.show_hud;
+      SaveConfig();
+      ShowToast(g_config.show_hud ? "Performance HUD: ON" : "Performance HUD: OFF");
+    }
+    if (KeyPressed(g_config.fg_toggle_key)) {
+      if (g_fg.loaded()) {
+        if (g_config.frame_generation != 0) {
+          g_last_fg_mode = g_config.frame_generation;
+          g_config.frame_generation = 0;
+          g_fg.SetMode(0);
+          SaveConfig();
+          ShowToast("Frame Generation: OFF");
+        } else {
+          const int target = g_last_fg_mode != 0 ? g_last_fg_mode : 2;
+          g_config.frame_generation = target;
+          g_fg.SetMode(target);
+          SaveConfig();
+          ShowToast(target < 0 ? "Frame Generation: Dynamic" : "Frame Generation: " + std::to_string(target) + "x");
+        }
+      } else {
+        ShowToast("Frame Gen not loaded (enable in menu & restart)");
+      }
+    }
+    if (KeyPressed(g_config.scale_cycle_key)) {
+      static constexpr float kCycleScales[] = {1.00f, 0.71f, 0.67f, 0.58f};
+      static constexpr const char* kCycleNames[] = {"100% (DLAA)", "71% (Ultra Quality)", "67% (Quality)",
+                                                    "58% (Balanced)"};
+      const float cur = g_config.render_scale.load();
+      int next = 0;
+      for (int i = 0; i < 4; ++i) {
+        if (cur > kCycleScales[i] + 0.015f) {
+          next = i;
+          break;
+        }
+        if (std::fabs(cur - kCycleScales[i]) <= 0.015f) {
+          next = (i + 1) % 4;
+          break;
+        }
+      }
+      SetRenderScale(kCycleScales[next]);
+      SaveConfig();
+      ShowToast(std::string("Render Scale: ") + kCycleNames[next]);
+    }
   }
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
@@ -6363,6 +6575,43 @@ void OnReshadePresent(effect_runtime* runtime) {
   static uint64_t wind_debug_frame = 0;
   static std::string tree_request;  // the pending "treedump" command
   static std::string profile_request;  // the pending "gpuprofile" command
+  if (g_ui_profile_running.load(std::memory_order_relaxed)) {
+    if (g_frame.load() > g_profiler.end() + 3) {
+      command_queue* const queue = runtime->get_command_queue();
+      queue->wait_idle();
+      erdlss::g_marker_hook = nullptr;
+      if (const uint32_t used = g_profiler.used(); used != 0)
+        queue->get_immediate_command_list()->copy_query_heap_results(
+            {reinterpret_cast<uint64_t>(g_profiler.heap())}, query_type::timestamp, 0, used,
+            {reinterpret_cast<uint64_t>(g_profiler.readback())}, 0, sizeof(uint64_t));
+      queue->flush_immediate_command_list();
+      queue->wait_idle();
+      std::vector<erdlss::GpuProfiler::PassSummary> passes;
+      std::string summary = g_profiler.Summarize(&passes, 18);
+      {
+        std::lock_guard lock(g_ui_profile_mutex);
+        g_ui_profile_status = std::move(summary);
+        g_ui_profile_passes = std::move(passes);
+      }
+      g_ui_profile_running = false;
+      ShowToast("GPU Pass Profile ready");
+    }
+    return;
+  }
+  if (profile_request.empty() && g_ui_profile_request.exchange(false)) {
+    if (!g_profiler.ready() &&
+        (g_device == nullptr || !g_profiler.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native())))) {
+      std::lock_guard lock(g_ui_profile_mutex);
+      g_ui_profile_status = "could not create timestamp heap";
+    } else {
+      g_profiler.Arm(g_frame.load() + 2, 8, "ui");
+      erdlss::g_marker_hook = &ProfileMarker;
+      g_ui_profile_running = true;
+      std::lock_guard lock(g_ui_profile_mutex);
+      g_ui_profile_status = "Capturing 8 frames...";
+    }
+    return;
+  }
   if (!profile_request.empty()) {
     if (g_frame.load() > g_profiler.end() + 3) {
       command_queue* const queue = runtime->get_command_queue();
@@ -6939,6 +7188,191 @@ void OnReshadePresent(effect_runtime* runtime) {
   FinishRemote(command + " " + arg, result);
 }
 
+// --- UI helpers: hotkey picker, VRAM bar, floating Mini Performance HUD, and Toast pill --------------------
+
+struct HotkeyOption {
+  int vk;
+  const char* label;
+};
+
+constexpr HotkeyOption kHotkeyOptions[] = {
+    {0, "Off"},
+    {VK_F6, "F6"},
+    {VK_F7, "F7"},
+    {VK_F8, "F8"},
+    {VK_F9, "F9"},
+    {VK_F10, "F10"},
+    {VK_F11, "F11"},
+    {VK_F12, "F12"},
+    {VK_INSERT, "Insert"},
+    {VK_PAUSE, "Pause"},
+    {VK_SCROLL, "Scroll Lock"},
+    {VK_NUMPAD0, "Numpad 0"},
+    {VK_NUMPAD1, "Numpad 1"},
+    {VK_NUMPAD2, "Numpad 2"},
+    {VK_NUMPAD3, "Numpad 3"},
+    {VK_NUMPAD4, "Numpad 4"},
+    {VK_NUMPAD5, "Numpad 5"},
+    {VK_NUMPAD6, "Numpad 6"},
+    {VK_NUMPAD7, "Numpad 7"},
+    {VK_NUMPAD8, "Numpad 8"},
+    {VK_NUMPAD9, "Numpad 9"},
+};
+
+std::string HotkeyLabel(int vk) {
+  for (const HotkeyOption& opt : kHotkeyOptions)
+    if (opt.vk == vk) return opt.label;
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "VK 0x%02X", vk);
+  return buf;
+}
+
+bool HotkeyCombo(const char* label, int* vk) {
+  const std::string preview = HotkeyLabel(*vk);
+  bool changed = false;
+  if (ImGui::BeginCombo(label, preview.c_str())) {
+    for (const HotkeyOption& opt : kHotkeyOptions) {
+      if (ImGui::Selectable(opt.label, *vk == opt.vk)) {
+        *vk = opt.vk;
+        changed = true;
+      }
+    }
+    ImGui::EndCombo();
+  }
+  return changed;
+}
+
+ImVec4 VramBarColor(float pct) {
+  if (pct >= 90.0f) return ImVec4(0.88f, 0.25f, 0.22f, 1.0f);
+  if (pct >= 80.0f) return ImVec4(0.90f, 0.65f, 0.18f, 1.0f);
+  return ImVec4(0.24f, 0.72f, 0.42f, 1.0f);
+}
+
+void DrawVramBar(uint64_t used_bytes, uint64_t budget_bytes, float pct, float width) {
+  if (budget_bytes == 0) return;
+  char text[64];
+  std::snprintf(text, sizeof(text), "VRAM %.2f / %.2f GB (%.0f%%)",
+                static_cast<double>(used_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(budget_bytes) / (1024.0 * 1024.0 * 1024.0), pct);
+  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, VramBarColor(pct));
+  ImGui::ProgressBar(std::clamp(pct / 100.0f, 0.0f, 1.0f), ImVec2(width, 0.0f), text);
+  ImGui::PopStyleColor();
+}
+
+// Always-on lightweight ReShade overlay callback for the floating Mini Performance HUD and on-screen Toasts.
+// Fast-exits immediately with zero ImGui work whenever the HUD is off and no toast is visible.
+void OnReshadeOverlay(effect_runtime*) {
+  const uint64_t now_ms = GetTickCount64();
+  const bool toast_visible = now_ms < g_toast_until_ms.load(std::memory_order_relaxed);
+  const bool show_hud = g_config.show_hud;
+  if (!show_hud && !toast_visible) return;
+
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  if (display.x <= 0.0f || display.y <= 0.0f) return;
+
+  constexpr ImGuiWindowFlags kOverlayFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                             ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove |
+                                             ImGuiWindowFlags_NoInputs;
+
+  if (show_hud) {
+    float avg_fps = 0.0f, avg_ms = 0.0f, low1_fps = 0.0f, max_ms = 33.3f;
+    float graph[erdlss::FrameTimeTracker::kHistory] = {};
+    size_t graph_n = 0;
+    uint64_t vram_used = 0, vram_budget = 0;
+    float vram_pct = 0.0f;
+    {
+      std::lock_guard lock(g_telemetry_mutex);
+      avg_fps = g_ft_tracker.avg_fps;
+      avg_ms = g_ft_tracker.avg_ms;
+      low1_fps = g_ft_tracker.low1_fps;
+      max_ms = std::clamp(g_ft_tracker.max_ms * 1.15f, 16.7f, 66.7f);
+      if (g_config.hud_graph) graph_n = g_ft_tracker.CopyOrdered(graph, erdlss::FrameTimeTracker::kHistory);
+      vram_used = g_vram_usage_bytes;
+      vram_budget = g_vram_budget_bytes;
+      vram_pct = g_vram_pct;
+    }
+
+    const int corner = std::clamp(g_config.hud_corner, 0, 3);
+    const float pad = 14.0f;
+    const ImVec2 pos((corner & 1) ? display.x - pad : pad, (corner & 2) ? display.y - pad : pad);
+    const ImVec2 pivot((corner & 1) ? 1.0f : 0.0f, (corner & 2) ? 1.0f : 0.0f);
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
+    ImGui::SetNextWindowBgAlpha(std::clamp(g_config.hud_opacity, 0.15f, 0.95f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 7.0f));
+    if (ImGui::Begin("##EldenRingDLSS_HUD", nullptr, kOverlayFlags)) {
+      const bool dlss_on = g_config.enabled.load();
+      const bool rr_on = RrProcessingActive();
+      const float scale = g_config.render_scale.load();
+      const bool fg_active = g_fg.loaded() && g_fg.generating();
+      const uint32_t fg_mult = fg_active ? std::max<uint32_t>(2, g_fg.presented_multiplier()) : 1u;
+
+      if (fg_active) {
+        const float disp_fps = avg_fps * static_cast<float>(fg_mult);
+        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS", disp_fps);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(FG %ux | %.0f base  %.1f ms)", fg_mult, avg_fps, avg_ms);
+      } else {
+        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.1f FPS", avg_fps);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%.1f ms", avg_ms);
+      }
+      ImGui::SameLine();
+      ImGui::TextDisabled("| 1%%: %.0f", low1_fps);
+
+      const uint32_t iw = g_input_width.load(), ih = g_input_height.load();
+      const uint32_t ow = g_render_width.load(), oh = g_render_height.load();
+      const char* mode = !dlss_on ? "TAA" : rr_on ? "DLSS RR" : (scale >= 0.99f ? "DLAA" : "DLSS");
+      if (dlss_on && iw != 0 && ow != 0 && (iw != ow || ih != oh)) {
+        ImGui::Text("%s %d%% (%ux%u -> %ux%u)%s", mode, static_cast<int>(std::lround(scale * 100.0f)), iw, ih, ow, oh,
+                    (g_config.reflex || fg_active) ? " | Reflex" : "");
+      } else if (ow != 0) {
+        ImGui::Text("%s (%ux%u)%s", mode, ow, oh, (g_config.reflex || fg_active) ? " | Reflex" : "");
+      } else {
+        ImGui::Text("%s%s", mode, (g_config.reflex || fg_active) ? " | Reflex" : "");
+      }
+
+      if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, 250.0f);
+      if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "VRAM Guard: Water SSR paused");
+      if (g_config.hud_graph && graph_n > 2)
+        ImGui::PlotLines("##ft_hud", graph, static_cast<int>(graph_n), 0, nullptr, 0.0f, max_ms,
+                         ImVec2(250.0f, 36.0f));
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+  }
+
+  if (toast_visible) {
+    std::string msg;
+    uint64_t start_ms = 0;
+    {
+      std::lock_guard lock(g_toast.mutex);
+      msg = g_toast.message;
+      start_ms = g_toast.start_ms;
+    }
+    if (!msg.empty() && now_ms >= start_ms) {
+      const uint64_t age = now_ms - start_ms;
+      if (age < ToastState::kDurationMs) {
+        float alpha = 1.0f;
+        const uint64_t fade_start = ToastState::kDurationMs - ToastState::kFadeMs;
+        if (age > fade_start) alpha = 1.0f - static_cast<float>(age - fade_start) / static_cast<float>(ToastState::kFadeMs);
+        alpha = std::clamp(alpha, 0.0f, 1.0f);
+        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, 26.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.82f * alpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 7.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.97f, 1.0f, alpha));
+        if (ImGui::Begin("##EldenRingDLSS_Toast", nullptr, kOverlayFlags)) ImGui::TextUnformatted(msg.c_str());
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+      }
+    }
+  }
+}
+
 // DLSS Frame Generation (FrameGeneration in the ini). Streamline loads with the game, so switching it on from off
 // takes a restart; while it runs, the multiplier changes live.
 void FrameGenerationOverlay() {
@@ -6956,9 +7390,13 @@ void FrameGenerationOverlay() {
     for (int i = 0; i < 7; ++i) {
       if ((i >= 1 && i <= 5 && values[i] > max) || (i == 6 && !dynamic && g_config.frame_generation != -1)) continue;
       if (ImGui::Selectable(names[i], i == index)) {
+        if (values[i] != 0) g_last_fg_mode = values[i];
         g_config.frame_generation = values[i];
         g_fg.SetMode(values[i]);
         SaveConfig();
+        ShowToast(values[i] == 0 ? "Frame Generation: OFF"
+                                 : (values[i] < 0 ? "Frame Generation: Dynamic"
+                                                  : "Frame Generation: " + std::to_string(values[i]) + "x"));
       }
     }
     ImGui::EndCombo();
@@ -6966,200 +7404,436 @@ void FrameGenerationOverlay() {
   ImGui::SetItemTooltip("NVIDIA DLSS Frame Generation: shows generated frames between the game's own, made from its "
                         "depth, motion and the frame without the UI. RTX 40 or 50 series; more than 2x needs an RTX 50. "
                         "Needs hardware-accelerated GPU scheduling (Windows graphics settings), and turns Reflex on. "
-                        "Loads when the game starts: switching it on from off takes effect at the next start.");
-  if (loaded)
-    ImGui::Text("  %s", g_fg.status().c_str());
-  else if (g_config.frame_generation != 0)
-    ImGui::Text("  %s", g_fg.status() == "off" ? "takes effect at the next start of the game"
-                                                 : ("unavailable: " + g_fg.status()).c_str());
+                        "Loads when the game starts: switching it on from off takes effect at the next start.\n"
+                        "Live toggle hotkey: %s.",
+                        HotkeyLabel(g_config.fg_toggle_key).c_str());
+  if (loaded) {
+    if (g_fg.generating())
+      ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "  %s (presenting %ux)", g_fg.status().c_str(),
+                         std::max<uint32_t>(2, g_fg.presented_multiplier()));
+    else
+      ImGui::TextDisabled("  %s", g_fg.status().c_str());
+  } else if (g_config.frame_generation != 0) {
+    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f), "  %s",
+                       g_fg.status() == "off" ? "takes effect at the next start of the game"
+                                              : ("unavailable: " + g_fg.status()).c_str());
+  }
+}
+
+void ApplyProfilePreset(const char* name, bool enabled, bool rr, float scale, int preset, bool water_ssr,
+                        bool sharpen, bool ca, bool wind, bool trees, bool npc, bool object_blur,
+                        bool exposure = true) {
+  SetDlssEnabled(enabled);
+  if (g_config.ray_reconstruction.load() != rr) SetRayReconstruction(rr);
+  SetRenderScale(scale);
+  if (g_config.preset != preset) {
+    g_config.preset = preset;
+    g_recreate = true;
+  }
+  g_config.water_reflections = water_ssr;
+  g_config.game_sharpening = sharpen;
+  g_config.game_exposure = exposure;
+  g_config.chromatic_aberration = ca;
+  g_config.wind_motion = wind;
+  g_config.wind_trees = trees;
+  g_config.npc_motion = npc;
+  SetObjectBlur(object_blur);
+  SaveConfig();
+  ShowToast(std::string("Preset applied: ") + name);
 }
 
 void OnOverlay(effect_runtime*) {
-  bool enabled = g_config.enabled;
-  if (ImGui::Checkbox("Use DLSS instead of the game's TAA", &enabled)) {
-    SetDlssEnabled(enabled);
-    SaveConfig();
+  g_overlay_last_ms.store(GetTickCount64(), std::memory_order_relaxed);
+
+  // Snapshot telemetry once for this ImGui frame.
+  float avg_fps = 0.0f, avg_ms = 0.0f, low1_fps = 0.0f, max_ms = 33.3f;
+  float graph[erdlss::FrameTimeTracker::kHistory] = {};
+  size_t graph_n = 0;
+  uint64_t vram_used = 0, vram_budget = 0;
+  float vram_pct = 0.0f;
+  {
+    std::lock_guard lock(g_telemetry_mutex);
+    avg_fps = g_ft_tracker.avg_fps;
+    avg_ms = g_ft_tracker.avg_ms;
+    low1_fps = g_ft_tracker.low1_fps;
+    max_ms = std::clamp(g_ft_tracker.max_ms * 1.15f, 16.7f, 66.7f);
+    graph_n = g_ft_tracker.CopyOrdered(graph, erdlss::FrameTimeTracker::kHistory);
+    vram_used = g_vram_usage_bytes;
+    vram_budget = g_vram_budget_bytes;
+    vram_pct = g_vram_pct;
   }
-  ImGui::SetItemTooltip("Toggle in game with F9 (ToggleKey in EldenRingDLSS.ini).");
-  bool rr = g_config.ray_reconstruction;
-  if (ImGui::Checkbox("Ray Reconstruction", &rr)) {
-    SetRayReconstruction(rr);
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("DLSS Ray Reconstruction replaces the game's ray tracing denoisers, which blur the sun shadows "
-                        "of grass and leaves and ghost under trees. Works while the game's ray tracing is on (Ray "
-                        "Tracing Quality in the graphics settings). The add-on then traces its own sun shadow and AO "
-                        "rays, one of each per pixel at the render size (RtShadowRayGen in EldenRingDLSS.ini, 0 keeps "
-                        "the game's). Best with upscaling: at 4K on an RTX 5070 Ti it takes about 4 ms at a 50%% "
-                        "render scale and 12 ms at 100%%, partly paid back by the denoisers it replaces.");
+
+  // --- Live Status Header ---
+  const bool dlss_on = g_config.enabled.load();
   const bool rr_running = RrProcessingActive();
-  if (g_config.ray_reconstruction) {
-    const char* state = "  running";
-    if (!g_config.enabled)
-      state = "  needs DLSS on";
-    else if (!g_nvidia_ready)
-      state = "  starting";
-    else if (!g_dlss.rr_available())
-      state = "  not available: nvngx_dlssd.dll is missing or the driver is too old";
-    else if (g_rr_guides_failed)
-      state = "  unavailable: its guide buffers could not be created (see ReShade.log)";
-    else if (!RayTracingActive())
-      state = "  waiting for the game's ray tracing (Ray Tracing Quality in the graphics settings)";
-    else if (!rr_running)
-      state = "  starting";
-    else if (OurAoActive())
-      state = "  running, with the add-on's rays";
-    ImGui::TextUnformatted(state);
-  } else if (g_config.enabled && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
-    ImGui::TextUnformatted("  recommended: the game's ray tracing is on");
-  }
+  const float scale = g_config.render_scale.load();
+  const bool fg_active = g_fg.loaded() && g_fg.generating();
+  const uint32_t fg_mult = fg_active ? std::max<uint32_t>(2, g_fg.presented_multiplier()) : 1u;
 
-  // NVIDIA's default depends on the mode the render scale maps to.
-  char default_name[16];
-  std::snprintf(default_name, sizeof(default_name), "Default (%s)",
-                erdlss::DefaultPresetLetter(g_config.render_scale));
-  const char* const preset_names[] = {default_name, "E (older CNN model, lightest)", "J", "K", "L", "M"};
-  static const int kPresetValues[] = {0, 5, 10, 11, 12, 13};
-  constexpr int kPresetCount = 6;
-  int index = 0;
-  for (int i = 0; i < kPresetCount; ++i)
-    if (kPresetValues[i] == g_config.preset) index = i;
-  if (ImGui::Combo("Preset", &index, preset_names, kPresetCount)) {
-    g_config.preset = kPresetValues[index];
-    g_recreate = true;
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("K: transformer model, NVIDIA's default for DLAA, Quality and Balanced.\n"
-                        "M and L: newer transformer models, NVIDIA's defaults for Performance and Ultra Performance.\n"
-                        "They cost more than K, much more on RTX 20 and 30 cards (NVIDIA recommends K there).\n"
-                        "E: the older CNN model, about half of K's cost.");
-  if (rr_running) ImGui::TextUnformatted("  not used while Ray Reconstruction runs (it has its own model)");
-  // Applied on release: every change recreates the DLSS feature.
-  static int scale_percent = 0;
-  if (!ImGui::IsAnyItemActive()) scale_percent = static_cast<int>(std::lround(g_config.render_scale * 100.0f));
-  ImGui::SliderInt("Render scale", &scale_percent, static_cast<int>(kMinRenderScale * 100.0f), 100, "%d%%");
-  if (ImGui::IsItemDeactivatedAfterEdit()) {
-    g_rr_active = false;
-    g_config.render_scale = std::clamp(scale_percent / 100.0f, kMinRenderScale, 1.0f);
-    if (g_config.render_scale < 1.0f) g_track_resource_states = true;
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("The scene renders at this share of the screen size (per axis) and DLSS upscales it: 100%% "
-                        "is DLAA, 67%% matches DLSS Quality, 58%% Balanced, 50%% Performance. The texture mip bias "
-                        "follows at the next start.");
-  if (g_config.enabled && g_input_width.load() != 0)
-    ImGui::Text("  rendering %ux%u of %ux%u", g_input_width.load(), g_input_height.load(), g_render_width.load(),
-                g_render_height.load());
-  if (g_render_scale_missing) ImGui::Text("  the engine's scale control was not found; rendering at full size");
-  if (ImGui::Checkbox("Native-size water reflections", &g_config.water_reflections)) SaveConfig();
-  ImGui::SetItemTooltip("Below a 100%% render scale the game traces the water's reflections at the render scale too: "
-                        "on a 4K screen at 50%% in 960x540 pixels instead of 1920x1080, which makes them coarse and "
-                        "noisy. This traces them at the size the game uses at 100%%, in buffers of the add-on's own "
-                        "(about 170 MB of video memory on a 4K screen at 50%%, less at higher render scales).");
-  if (g_config.water_reflections && SsrWanted()) {
-    std::unique_lock lock(g_ssr_mutex, std::try_to_lock);
-    if (lock.owns_lock()) {
-      if (g_ssr_failed)
-        ImGui::Text("  unavailable: %s", g_water_ssr.status().c_str());
-      else if (g_water_ssr.sized() && g_ssr_chain.load())
-        ImGui::Text("  tracing %ldx%ld (%.0f MB)", std::lround(g_water_ssr.share_width()),
-                    std::lround(g_water_ssr.share_height()), static_cast<double>(g_water_ssr.bytes()) / 1048576.0);
-      else
-        ImGui::TextUnformatted("  waiting for the game's water reflections");
-    }
-  }
-  if (ImGui::Checkbox("Game sharpening on top of DLSS", &g_config.game_sharpening)) SaveConfig();
-  ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output as is.");
-  if (g_config.game_sharpening) {
-    if (ImGui::SliderFloat("Sharpening strength", &g_config.sharpen_strength, 0.0f, 0.5f, "%.2f")) SaveConfig();
-    ImGui::SetItemTooltip("The game uses 0.25 with its own TAA.");
-  }
-  if (ImGui::Checkbox("Use the game's exposure", &g_config.game_exposure)) {
-    g_reset = true;
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("Gives DLSS the tonemapper's exposure. Off lets DLSS estimate exposure itself.");
-  if (ImGui::Checkbox("Chromatic aberration (game default)", &g_config.chromatic_aberration)) SaveConfig();
-  ImGui::SetItemTooltip("The game's lens effect: red and blue shift up to a pixel apart toward the left and right "
-                        "edges, which softens the image there. Works with DLSS on or off.");
-  if (ImGui::Checkbox("Wind motion vectors", &g_config.wind_motion)) SaveConfig();
-  ImGui::SetItemTooltip("Gives grass and bushes swaying in the wind motion vectors, so DLSS (or the game's TAA) can "
-                        "follow them instead of smearing. Costs GPU time (about 1 ms at 4K in a grass field).");
-  if (g_config.wind_motion && g_config.wind_mode == 1) {
-    ImGui::Indent();
-    if (ImGui::Checkbox("Tree motion vectors", &g_config.wind_trees)) SaveConfig();
-    ImGui::SetItemTooltip("Also gives SpeedTree trees and shrubs motion vectors. Costs about 0.5 ms more in a forest "
-                          "at 4K with render scale 0.50, and about %d MB of video memory.",
-                          g_config.wind_tree_capacity * 32 + 13);
-    ImGui::Unindent();
-  }
-  if (ImGui::Checkbox("Enemy, NPC and animal motion vectors", &g_config.npc_motion)) SaveConfig();
-  ImGui::SetItemTooltip("The game only gives the player's character motion vectors, so DLSS smears moving enemies, "
-                        "NPCs and animals. This gives them motion from last frame's pose (about 0.2-0.3 ms). Uses "
-                        "about 64 MB of video memory plus the tree path's stream buffers.");
-  if (g_config.npc_motion && g_skin_failed.load()) ImGui::Text("  unavailable: %s", g_skin.status().c_str());
-  bool object_blur = g_config.object_blur;
-  if (ImGui::Checkbox("Object-only motion blur", &object_blur)) {
-    SetObjectBlur(object_blur);
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("With the game's motion blur on (Low, Medium or High), blurs only what moves both on the screen "
-                        "and in the world: enemies, animals, swings. Turning the camera no longer blurs the scene.");
-  if (ImGui::Checkbox("NVIDIA Reflex low latency (experimental)", &g_config.reflex)) {
-    if (g_fg.loaded())
-      g_fg.SetReflex(g_config.reflex);
-    else if (g_nvidia_ready)
-      g_reflex.SetEnabled(g_config.reflex);
-    SaveConfig();
-  }
-  ImGui::SetItemTooltip("Keeps the CPU from queuing frames ahead of the GPU, which lowers input latency when the GPU "
-                        "is the bottleneck. Added by the add-on at the present, not by the game. %s",
-                        g_fg.loaded()        ? "Runs through Streamline, and always while frame generation is on."
-                        : g_nvidia_ready ? g_reflex.status().c_str()
-                                         : "Starting.");
-  FrameGenerationOverlay();
-  if (g_config.wind_motion) {
-    std::unique_lock lock(g_wind_mutex, std::try_to_lock);
-    if (lock.owns_lock()) {
-      if (g_config.wind_mode == 1)
-        ImGui::Text("  grass: %s, %zu pipelines; trees: %s, %zu pipelines; %llu errors%s%s",
-                    g_port_ready.load() ? "running" : g_wind_port.status().c_str(), g_wind_port.pipeline_count(),
-                    g_wind_ready.load() ? (g_config.wind_trees ? "running" : "paused")
-                    : g_config.wind_trees ? g_wind.status().c_str()
-                                          : "off",
-                    g_wind.pipeline_count(), static_cast<unsigned long long>(g_wind_errors.load()),
-                    g_wind_error.empty() ? "" : ": ", g_wind_error.c_str());
-      else
-        ImGui::Text("  %s, %zu pipelines, %llu errors%s%s",
-                    g_wind_ready.load() ? "running (stream output)" : g_wind.status().c_str(),
-                    g_wind.pipeline_count(), static_cast<unsigned long long>(g_wind_errors.load()),
-                    g_wind_error.empty() ? "" : ": ", g_wind_error.c_str());
-    }
-  }
-  ImGui::Text("Texture mip bias: %+.2f on %llu samplers (MipBias in EldenRingDLSS.ini plus log2 of the render "
-              "scale, set at startup)",
-              g_applied_mip_bias, static_cast<unsigned long long>(g_biased_samplers.load()));
-
-  if (!g_nvidia_ready) {
-    ImGui::TextUnformatted("DLSS: starting NVIDIA's libraries");
+  if (!dlss_on) {
+    ImGui::TextColored(ImVec4(0.75f, 0.75f, 0.75f, 1.0f), "[TAA]");
+  } else if (rr_running) {
+    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "[DLSS RR]");
+  } else if (scale >= 0.99f) {
+    ImGui::TextColored(ImVec4(0.42f, 0.92f, 0.56f, 1.0f), "[DLAA]");
   } else {
-    std::unique_lock lock(g_dlss_mutex, std::try_to_lock);
-    if (lock.owns_lock()) ImGui::Text("DLSS: %s", g_dlss.status().c_str());
+    ImGui::TextColored(ImVec4(0.42f, 0.92f, 0.56f, 1.0f), "[DLSS %d%%]",
+                       static_cast<int>(std::lround(scale * 100.0f)));
   }
-  ImGui::Text("TAA draws: %llu   DLSS frames: %llu   failures: %llu",
-              static_cast<unsigned long long>(g_taa_draws.load()),
-              static_cast<unsigned long long>(g_dlss_frames.load()),
-              static_cast<unsigned long long>(g_failures.load()));
-  {
-    std::lock_guard lock(g_info_mutex);
-    ImGui::TextWrapped("%s", g_taa_info.c_str());
+  const uint32_t iw = g_input_width.load(), ih = g_input_height.load();
+  const uint32_t ow = g_render_width.load(), oh = g_render_height.load();
+  if (ow != 0) {
+    ImGui::SameLine();
+    if (dlss_on && iw != 0 && (iw != ow || ih != oh))
+      ImGui::Text("%ux%u -> %ux%u", iw, ih, ow, oh);
+    else
+      ImGui::Text("%ux%u", ow, oh);
   }
-  {
-    std::lock_guard lock(g_scene_mutex);
-    ImGui::Text("Jitter (NDC): %+.6f %+.6f   exposure %.3g", g_scene.jitter_ndc_x, g_scene.jitter_ndc_y,
-                g_scene.exposure);
+  if (avg_fps > 0.0f) {
+    ImGui::SameLine();
+    if (fg_active)
+      ImGui::TextDisabled("| %.0f FPS (FG %ux)", avg_fps * static_cast<float>(fg_mult), fg_mult);
+    else
+      ImGui::TextDisabled("| %.1f FPS (1%%: %.0f)", avg_fps, low1_fps);
+  }
+  if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, -1.0f);
+
+  // --- 1-Click Profile Presets ---
+  ImGui::SeparatorText("Quick Presets");
+  if (ImGui::SmallButton("DLAA Ultra")) {
+    ApplyProfilePreset("DLAA Ultra", true, false, 1.00f, 0, true, false, false, true, true, true, false);
+  }
+  ImGui::SetItemTooltip("100%% native DLAA, Preset K, CA off, Wind/Tree/NPC motion vectors on.");
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Quality 71%")) {
+    ApplyProfilePreset("Quality 71%", true, false, 0.71f, 0, true, false, false, true, true, true, false);
+  }
+  ImGui::SetItemTooltip("71%% Ultra Quality (ideal for 1440p), Preset K, native water SSR, CA off, full motion vectors.");
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Balanced 58%")) {
+    ApplyProfilePreset("Balanced 58%", true, false, 0.58f, 0, true, false, false, true, true, true, false);
+  }
+  ImGui::SetItemTooltip("58%% Balanced upscaling, Preset K, native water SSR, CA off, full motion vectors.");
+  ImGui::SameLine();
+  if (ImGui::SmallButton("RT + RR")) {
+    ApplyProfilePreset("RT + Ray Reconstruction", true, true, 0.67f, 0, true, false, false, true, true, true, false);
+  }
+  ImGui::SetItemTooltip("67%% Quality + DLSS Ray Reconstruction for in-game Ray Tracing, CA off, full motion vectors.");
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Defaults")) {
+    ApplyProfilePreset("Defaults", true, false, 1.00f, 0, true, false, true, false, true, false, false);
+  }
+  ImGui::SetItemTooltip("Restore stock DLAA defaults (keeps your Frame Generation, Reflex, HUD, and hotkey settings).");
+
+  // --- Upscaling & Image ---
+  if (ImGui::CollapsingHeader("Upscaling & Image", ImGuiTreeNodeFlags_DefaultOpen)) {
+    bool enabled = g_config.enabled;
+    if (ImGui::Checkbox("Use DLSS instead of the game's TAA", &enabled)) {
+      SetDlssEnabled(enabled);
+      SaveConfig();
+      ShowToast(enabled ? "DLSS: ON" : "DLSS: OFF (Game TAA)");
+    }
+    ImGui::SetItemTooltip("Toggle in game with %s (ToggleKey in EldenRingDLSS.ini).",
+                          HotkeyLabel(g_config.toggle_key).c_str());
+
+    bool rr = g_config.ray_reconstruction;
+    if (ImGui::Checkbox("Ray Reconstruction", &rr)) {
+      SetRayReconstruction(rr);
+      SaveConfig();
+      ShowToast(rr ? "Ray Reconstruction: ON" : "Ray Reconstruction: OFF");
+    }
+    ImGui::SetItemTooltip("DLSS Ray Reconstruction replaces the game's ray tracing denoisers, which blur the sun "
+                          "shadows of grass and leaves and ghost under trees. Works while the game's ray tracing is on "
+                          "(Ray Tracing Quality in the graphics settings). The add-on then traces its own sun shadow "
+                          "and AO rays, one of each per pixel at the render size (RtShadowRayGen in EldenRingDLSS.ini, "
+                          "0 keeps the game's).");
+    if (g_config.ray_reconstruction) {
+      const char* state = "  running";
+      if (!g_config.enabled)
+        state = "  needs DLSS on";
+      else if (!g_nvidia_ready)
+        state = "  starting";
+      else if (!g_dlss.rr_available())
+        state = "  not available: nvngx_dlssd.dll is missing or the driver is too old";
+      else if (g_rr_guides_failed)
+        state = "  unavailable: its guide buffers could not be created (see ReShade.log)";
+      else if (!RayTracingActive())
+        state = "  waiting for the game's ray tracing (Ray Tracing Quality in the graphics settings)";
+      else if (!rr_running)
+        state = "  starting";
+      else if (OurAoActive())
+        state = "  running, with the add-on's rays";
+      ImGui::TextDisabled("%s", state);
+    } else if (g_config.enabled && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
+      ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "  recommended: the game's ray tracing is on");
+    }
+
+    char default_name[16];
+    std::snprintf(default_name, sizeof(default_name), "Default (%s)",
+                  erdlss::DefaultPresetLetter(g_config.render_scale));
+    const char* const preset_names[] = {default_name, "E (older CNN model, lightest)", "J", "K", "L", "M"};
+    static const int kPresetValues[] = {0, 5, 10, 11, 12, 13};
+    constexpr int kPresetCount = 6;
+    int index = 0;
+    for (int i = 0; i < kPresetCount; ++i)
+      if (kPresetValues[i] == g_config.preset) index = i;
+    if (ImGui::Combo("Preset", &index, preset_names, kPresetCount)) {
+      g_config.preset = kPresetValues[index];
+      g_recreate = true;
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("K: transformer model, NVIDIA's default for DLAA, Quality and Balanced.\n"
+                          "M and L: newer transformer models, NVIDIA's defaults for Performance and Ultra Performance.\n"
+                          "They cost more than K, much more on RTX 20 and 30 cards (NVIDIA recommends K there).\n"
+                          "E: the older CNN model, about half of K's cost.");
+    if (rr_running) ImGui::TextDisabled("  not used while Ray Reconstruction runs (it has its own model)");
+
+    static int scale_percent = 0;
+    if (!ImGui::IsAnyItemActive()) scale_percent = static_cast<int>(std::lround(g_config.render_scale * 100.0f));
+    ImGui::SliderInt("Render scale", &scale_percent, static_cast<int>(kMinRenderScale * 100.0f), 100, "%d%%");
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      SetRenderScale(scale_percent / 100.0f);
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("The scene renders at this share of the screen size (per axis) and DLSS upscales it: 100%% "
+                          "is DLAA, 67%% matches DLSS Quality, 58%% Balanced, 50%% Performance. The texture mip bias "
+                          "follows at the next start.");
+
+    // Quick scale buttons right under the slider.
+    struct ScaleBtn {
+      const char* label;
+      float value;
+    };
+    constexpr ScaleBtn kScaleBtns[] = {
+        {"DLAA 100%", 1.00f}, {"71%", 0.71f}, {"67% Qual", 0.67f}, {"58% Bal", 0.58f}, {"50% Perf", 0.50f},
+    };
+    for (int i = 0; i < 5; ++i) {
+      if (i > 0) ImGui::SameLine();
+      const bool active = std::fabs(g_config.render_scale.load() - kScaleBtns[i].value) < 0.015f;
+      if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.34f, 1.0f));
+      if (ImGui::SmallButton(kScaleBtns[i].label)) {
+        SetRenderScale(kScaleBtns[i].value);
+        scale_percent = static_cast<int>(std::lround(kScaleBtns[i].value * 100.0f));
+        SaveConfig();
+        ShowToast(std::string("Render Scale: ") + kScaleBtns[i].label);
+      }
+      if (active) ImGui::PopStyleColor();
+    }
+    if (g_render_scale_missing)
+      ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                         "  the engine's scale control was not found; rendering at full size");
+
+    if (ImGui::Checkbox("Native-size water reflections", &g_config.water_reflections)) SaveConfig();
+    ImGui::SetItemTooltip("Below a 100%% render scale the game traces the water's reflections at the render scale too. "
+                          "This traces them at the size the game uses at 100%%, in buffers of the add-on's own.");
+    if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed)) {
+      ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "  paused by VRAM Guard (high VRAM usage)");
+    } else if (g_config.water_reflections && SsrWanted()) {
+      std::unique_lock lock(g_ssr_mutex, std::try_to_lock);
+      if (lock.owns_lock()) {
+        if (g_ssr_failed)
+          ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "  unavailable: %s", g_water_ssr.status().c_str());
+        else if (g_water_ssr.sized() && g_ssr_chain.load())
+          ImGui::TextDisabled("  tracing %ldx%ld (%.0f MB)", std::lround(g_water_ssr.share_width()),
+                              std::lround(g_water_ssr.share_height()),
+                              static_cast<double>(g_water_ssr.bytes()) / 1048576.0);
+        else
+          ImGui::TextDisabled("  waiting for the game's water reflections");
+      }
+    }
+
+    if (ImGui::Checkbox("Game sharpening on top of DLSS", &g_config.game_sharpening)) SaveConfig();
+    ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output as is.");
+    if (g_config.game_sharpening) {
+      ImGui::Indent();
+      if (ImGui::SliderFloat("Sharpening strength", &g_config.sharpen_strength, 0.0f, 0.5f, "%.2f")) SaveConfig();
+      ImGui::SetItemTooltip("The game uses 0.25 with its own TAA.");
+      ImGui::Unindent();
+    }
+    if (ImGui::Checkbox("Use the game's exposure", &g_config.game_exposure)) {
+      g_reset = true;
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Gives DLSS the tonemapper's exposure. Off lets DLSS estimate exposure itself.");
+    if (ImGui::Checkbox("Chromatic aberration (game default)", &g_config.chromatic_aberration)) SaveConfig();
+    ImGui::SetItemTooltip("The game's lens effect: red and blue shift up to a pixel apart toward the left and right "
+                          "edges, which softens the image there. Works with DLSS on or off.");
   }
 
+  // --- Frame Generation & Reflex ---
+  if (ImGui::CollapsingHeader("Frame Generation & Reflex", ImGuiTreeNodeFlags_DefaultOpen)) {
+    FrameGenerationOverlay();
+    if (ImGui::Checkbox("NVIDIA Reflex low latency (experimental)", &g_config.reflex)) {
+      if (g_fg.loaded())
+        g_fg.SetReflex(g_config.reflex);
+      else if (g_nvidia_ready)
+        g_reflex.SetEnabled(g_config.reflex);
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Keeps the CPU from queuing frames ahead of the GPU, which lowers input latency when the GPU "
+                          "is the bottleneck. Added by the add-on at the present, not by the game. %s",
+                          g_fg.loaded()    ? "Runs through Streamline, and always while frame generation is on."
+                          : g_nvidia_ready ? g_reflex.status().c_str()
+                                           : "Starting.");
+  }
+
+  // --- Motion Vectors & Blur ---
+  if (ImGui::CollapsingHeader("Motion Vectors & Blur")) {
+    if (ImGui::Checkbox("Wind motion vectors", &g_config.wind_motion)) SaveConfig();
+    ImGui::SetItemTooltip("Gives grass and bushes swaying in the wind motion vectors, so DLSS (or the game's TAA) can "
+                          "follow them instead of smearing.");
+    if (g_config.wind_motion && g_config.wind_mode == 1) {
+      ImGui::Indent();
+      if (ImGui::Checkbox("Tree motion vectors", &g_config.wind_trees)) SaveConfig();
+      ImGui::SetItemTooltip("Also gives SpeedTree trees and shrubs motion vectors (~%d MB VRAM).",
+                            g_config.wind_tree_capacity * 32 + 13);
+      ImGui::Unindent();
+    }
+    if (ImGui::Checkbox("Enemy, NPC and animal motion vectors", &g_config.npc_motion)) SaveConfig();
+    ImGui::SetItemTooltip("Gives moving enemies, NPCs and animals motion vectors from last frame's pose (~64 MB VRAM "
+                          "plus the tree path's stream buffers).");
+    if (g_config.npc_motion && g_skin_failed.load())
+      ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "  unavailable: %s", g_skin.status().c_str());
+    bool object_blur = g_config.object_blur;
+    if (ImGui::Checkbox("Object-only motion blur", &object_blur)) {
+      SetObjectBlur(object_blur);
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("With the game's motion blur on (Low, Medium or High), blurs only moving objects; turning "
+                          "the camera no longer blurs the scene.");
+    if (g_config.wind_motion) {
+      std::unique_lock lock(g_wind_mutex, std::try_to_lock);
+      if (lock.owns_lock()) {
+        if (g_config.wind_mode == 1)
+          ImGui::TextDisabled("  grass: %s (%zu); trees: %s (%zu); %llu errors%s%s",
+                              g_port_ready.load() ? "running" : g_wind_port.status().c_str(),
+                              g_wind_port.pipeline_count(),
+                              g_wind_ready.load() ? (g_config.wind_trees ? "running" : "paused")
+                              : g_config.wind_trees ? g_wind.status().c_str()
+                                                    : "off",
+                              g_wind.pipeline_count(), static_cast<unsigned long long>(g_wind_errors.load()),
+                              g_wind_error.empty() ? "" : ": ", g_wind_error.c_str());
+        else
+          ImGui::TextDisabled("  %s, %zu pipelines, %llu errors%s%s",
+                              g_wind_ready.load() ? "running (stream output)" : g_wind.status().c_str(),
+                              g_wind.pipeline_count(), static_cast<unsigned long long>(g_wind_errors.load()),
+                              g_wind_error.empty() ? "" : ": ", g_wind_error.c_str());
+      }
+    }
+  }
+
+  // --- HUD, Hotkeys & VRAM Guard ---
+  if (ImGui::CollapsingHeader("HUD, Hotkeys & VRAM Guard")) {
+    if (ImGui::Checkbox("Show floating Performance HUD", &g_config.show_hud)) SaveConfig();
+    ImGui::SetItemTooltip("Non-interactive mini HUD showing FPS, FG multiplier, 1%% low, resolution, VRAM, and frame "
+                          "time graph. Zero overhead when off. Toggle hotkey: %s.",
+                          HotkeyLabel(g_config.hud_toggle_key).c_str());
+    if (g_config.show_hud) {
+      ImGui::Indent();
+      const char* const corners[] = {"Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"};
+      if (ImGui::Combo("HUD corner", &g_config.hud_corner, corners, 4)) SaveConfig();
+      if (ImGui::Checkbox("Show frame-time graph", &g_config.hud_graph)) SaveConfig();
+      if (ImGui::SliderFloat("HUD opacity", &g_config.hud_opacity, 0.15f, 0.95f, "%.2f")) SaveConfig();
+      ImGui::Unindent();
+    }
+    if (ImGui::Checkbox("Show on-screen toast notifications", &g_config.show_toasts)) SaveConfig();
+    ImGui::SetItemTooltip("Shows a brief auto-fading pill at top-center when hotkeys, presets, or VRAM Guard trigger.");
+
+    ImGui::SeparatorText("Hotkeys (ignored when Alt/Ctrl/Shift held)");
+    if (HotkeyCombo("Toggle DLSS", &g_config.toggle_key)) SaveConfig();
+    if (HotkeyCombo("Toggle Performance HUD", &g_config.hud_toggle_key)) SaveConfig();
+    if (HotkeyCombo("Toggle Frame Generation", &g_config.fg_toggle_key)) SaveConfig();
+    if (HotkeyCombo("Cycle Render Scale (100/71/67/58%)", &g_config.scale_cycle_key)) SaveConfig();
+
+    ImGui::SeparatorText("VRAM Guard");
+    if (ImGui::Checkbox("Auto-pause Water Reflections when VRAM is high", &g_config.vram_guard)) SaveConfig();
+    ImGui::SetItemTooltip("Monitors DXGI local GPU memory every 500 ms. If usage stays above the threshold for 2 s, "
+                          "temporarily pauses native-size water reflections (saving ~100-170 MB VRAM) without changing "
+                          "your saved setting, and resumes automatically once VRAM drops 6%% below the threshold.");
+    if (g_config.vram_guard) {
+      ImGui::Indent();
+      if (ImGui::SliderInt("VRAM threshold", &g_config.vram_guard_pct, 80, 98, "%d%%")) SaveConfig();
+      if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "Status: Active (Water Reflections paused)");
+      else
+        ImGui::TextDisabled("Status: Standby (resumes below %d%%)", std::max(74, g_config.vram_guard_pct - 6));
+      ImGui::Unindent();
+    }
+  }
+
+  // --- Telemetry & Live GPU Profiler ---
+  if (ImGui::CollapsingHeader("Telemetry & GPU Profiler")) {
+    if (avg_fps > 0.0f) {
+      if (fg_active)
+        ImGui::Text("FPS: %.0f displayed (FG %ux) | %.1f base (%.2f ms) | 1%% Low: %.1f",
+                    avg_fps * static_cast<float>(fg_mult), fg_mult, avg_fps, avg_ms, low1_fps);
+      else
+        ImGui::Text("FPS: %.1f (%.2f ms) | 1%% Low: %.1f", avg_fps, avg_ms, low1_fps);
+      if (graph_n > 2)
+        ImGui::PlotLines("##ft_panel", graph, static_cast<int>(graph_n), 0, "Frame time (ms)", 0.0f, max_ms,
+                         ImVec2(-1.0f, 52.0f));
+    }
+    ImGui::Text("Texture mip bias: %+.2f on %llu samplers (set at startup)", g_applied_mip_bias,
+                static_cast<unsigned long long>(g_biased_samplers.load()));
+    if (!g_nvidia_ready) {
+      ImGui::TextUnformatted("DLSS: starting NVIDIA's libraries");
+    } else {
+      std::unique_lock lock(g_dlss_mutex, std::try_to_lock);
+      if (lock.owns_lock()) ImGui::Text("DLSS: %s", g_dlss.status().c_str());
+    }
+    ImGui::Text("TAA draws: %llu   DLSS frames: %llu   failures: %llu",
+                static_cast<unsigned long long>(g_taa_draws.load()),
+                static_cast<unsigned long long>(g_dlss_frames.load()),
+                static_cast<unsigned long long>(g_failures.load()));
+    {
+      std::lock_guard lock(g_info_mutex);
+      if (!g_taa_info.empty()) ImGui::TextWrapped("%s", g_taa_info.c_str());
+    }
+    {
+      std::lock_guard lock(g_scene_mutex);
+      ImGui::Text("Jitter (NDC): %+.6f %+.6f   exposure %.3g", g_scene.jitter_ndc_x, g_scene.jitter_ndc_y,
+                  g_scene.exposure);
+    }
+
+    ImGui::SeparatorText("Live GPU Pass Profiler");
+    const bool running = g_ui_profile_running.load(std::memory_order_relaxed);
+    ImGui::BeginDisabled(running);
+    if (ImGui::Button(running ? "Capturing 8 frames..." : "Measure GPU Passes (8 frames)")) {
+      g_ui_profile_request.store(true, std::memory_order_relaxed);
+    }
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Temporarily arms D3D12 timestamp queries for 8 frames and displays the top GPU passes in "
+                          "ms/frame. Zero overhead when idle.");
+
+    std::string prof_status;
+    std::vector<erdlss::GpuProfiler::PassSummary> passes;
+    {
+      std::lock_guard lock(g_ui_profile_mutex);
+      prof_status = g_ui_profile_status;
+      passes = g_ui_profile_passes;
+    }
+    if (!prof_status.empty()) ImGui::TextDisabled("%s", prof_status.c_str());
+    if (!passes.empty() &&
+        ImGui::BeginTable("##gpu_passes", 3,
+                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+      ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+      ImGui::TableSetupColumn("Avg (ms)", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+      ImGui::TableSetupColumn("Calls/f", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+      ImGui::TableHeadersRow();
+      for (const auto& p : passes) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(p.label.c_str());
+        ImGui::TableNextColumn();
+        ImGui::Text("%.3f", p.avg_ms);
+        ImGui::TableNextColumn();
+        ImGui::Text("%.1f", p.calls_per_frame);
+      }
+      ImGui::EndTable();
+    }
+  }
+
+  // --- Developer ---
   if (ImGui::CollapsingHeader("Developer")) {
     bool changed = ImGui::Checkbox("Flip jitter X", &g_config.flip_jitter_x);
     changed |= ImGui::Checkbox("Flip jitter Y", &g_config.flip_jitter_y);
@@ -7169,6 +7843,8 @@ void OnOverlay(effect_runtime*) {
       g_reset = true;
       SaveConfig();
     }
+    if (ImGui::Checkbox("Enable remote.txt polling", &g_config.remote_control)) SaveConfig();
+    ImGui::SetItemTooltip("Polls remote.txt next to the add-on for automated test commands. Keep off during gameplay.");
   }
 }
 
@@ -7256,6 +7932,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         if (resize) g_fg.HoldOff();
       });
       reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
+      reshade::register_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);
       reshade::register_overlay(nullptr, OnOverlay);
       break;
     case DLL_PROCESS_DETACH:

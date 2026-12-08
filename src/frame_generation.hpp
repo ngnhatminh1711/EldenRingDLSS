@@ -68,6 +68,8 @@ class FrameGeneration {
   int mode() const { return mode_.load(); }
   int max_multiplier() const { return static_cast<int>(max_generated_.load()) + 1; }
   bool dynamic_supported() const { return dynamic_supported_.load(); }
+  bool generating() const { return generating_.load(std::memory_order_relaxed); }
+  uint32_t presented_multiplier() const { return presented_multiplier_.load(std::memory_order_relaxed); }
 
   // Reflex low-latency mode; on regardless while frame generation runs.
   void SetReflex(bool on) { reflex_ = on; }
@@ -115,6 +117,8 @@ class FrameGeneration {
   std::atomic<bool> submit_marked_{false};
   std::atomic<uint32_t> max_generated_{1};  // DLSS-G's numFramesToGenerateMax
   std::atomic<bool> dynamic_supported_{false};
+  std::atomic<bool> generating_{false};
+  std::atomic<uint32_t> presented_multiplier_{1};
 
   std::mutex token_mutex_;
   uint32_t cached_token_frame_ = 0;
