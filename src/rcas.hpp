@@ -1,0 +1,58 @@
+// HDR-safe Robust Contrast Adaptive Sharpening (RCAS) compute pass on DLSS's output texture.
+// Runs directly from DLSS's UAV output into an internal UAV texture so the caller copies the sharpened texture straight
+// to the game's render target with zero extra copies. Lazily allocates its output texture and frees it after 10 s off.
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <d3d12.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace erdlss {
+
+class SharedSrvRing;
+
+class Rcas {
+ public:
+  bool Init(ID3D12Device* device, SharedSrvRing* shared_ring = nullptr);
+  void Shutdown();
+  bool ready() const { return pso_ != nullptr; }
+  const std::string& status() const { return status_; }
+
+  // Runs RCAS from `input` (entered and left in UNORDERED_ACCESS state) into the internal output texture (returned in
+  // UNORDERED_ACCESS state). Returns nullptr on failure so the caller can seamlessly fall back to `input`.
+  ID3D12Resource* Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, uint32_t width, uint32_t height,
+                      DXGI_FORMAT format, float sharpness, bool hdr, uint64_t frame);
+
+  // Reclaims the internal output texture when RCAS has been unused for >10 s, and frees retired resize buffers.
+  void Trim(uint64_t frame, bool keep);
+
+ private:
+  bool EnsureOutput(uint32_t width, uint32_t height, DXGI_FORMAT format, uint64_t frame);
+  void RetireOutput(uint64_t frame);
+
+  ID3D12Device* device_ = nullptr;
+  SharedSrvRing* shared_ring_ = nullptr;
+  ID3D12RootSignature* rs_ = nullptr;
+  ID3D12PipelineState* pso_ = nullptr;
+  ID3D12DescriptorHeap* heap_ = nullptr;  // fallback ring only when shared_ring_ == nullptr
+  uint32_t desc_inc_ = 0;
+  uint32_t heap_slot_ = 0;
+
+  ID3D12Resource* output_ = nullptr;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
+  uint64_t last_used_frame_ = 0;
+
+  struct Retired {
+    ID3D12Resource* res;
+    uint64_t frame;
+  };
+  std::vector<Retired> retired_;
+  std::string status_ = "off";
+};
+
+}  // namespace erdlss

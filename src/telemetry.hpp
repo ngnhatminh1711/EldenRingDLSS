@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -128,6 +129,48 @@ struct VramGuardState {
     }
     return 0;
   }
+};
+
+// Hysteresis controller for Auto Dynamic Resolution Scaling (Auto-DRS) targeting a base rendered FPS.
+// Drops quickly on heavy scenes and recovers gently with a deadband so render scale never oscillates.
+struct AutoDrsController {
+  static constexpr uint64_t kDropCooldownMs = 500;
+  static constexpr uint64_t kRaiseCooldownMs = 1500;
+  static constexpr float kDropStep = 0.04f;
+  static constexpr float kRaiseStep = 0.02f;
+  static constexpr float kDropDeadbandFps = 3.0f;
+  static constexpr float kRaiseDeadbandFps = 5.0f;
+
+  uint64_t last_change_ms = 0;
+
+  float Update(bool active, float avg_fps, float target_fps, float current_scale, float min_scale, float max_scale,
+               uint64_t now_ms) {
+    min_scale = std::clamp(min_scale, 0.50f, 0.95f);
+    max_scale = std::clamp(max_scale, min_scale, 0.95f);
+    if (!active || !(avg_fps > 5.0f) || !(target_fps >= 30.0f)) return current_scale;
+
+    const float clamped = std::clamp(current_scale, min_scale, max_scale);
+    if (std::fabs(clamped - current_scale) > 0.005f) {
+      last_change_ms = now_ms;
+      return clamped;
+    }
+
+    if (avg_fps < target_fps - kDropDeadbandFps && clamped > min_scale + 0.001f) {
+      if (last_change_ms == 0 || now_ms >= last_change_ms + kDropCooldownMs) {
+        const float step = (target_fps - avg_fps > 12.0f) ? (kDropStep * 1.5f) : kDropStep;
+        last_change_ms = now_ms;
+        return std::max(min_scale, clamped - step);
+      }
+    } else if (avg_fps > target_fps + kRaiseDeadbandFps && clamped < max_scale - 0.001f) {
+      if (last_change_ms == 0 || now_ms >= last_change_ms + kRaiseCooldownMs) {
+        last_change_ms = now_ms;
+        return std::min(max_scale, clamped + kRaiseStep);
+      }
+    }
+    return current_scale;
+  }
+
+  void Reset() { last_change_ms = 0; }
 };
 
 }  // namespace erdlss

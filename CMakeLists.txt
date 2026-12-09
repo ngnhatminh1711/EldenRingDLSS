@@ -50,7 +50,7 @@ function(shader symbol file profile entry)
   add_custom_command(
     OUTPUT ${header}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
-    COMMAND ${FXC} /nologo /T ${profile} /E ${entry} /O3 ${defines} /Vn ${symbol} /Fh ${header}
+    COMMAND ${FXC} /nologo /T ${profile} /E ${entry} /O3 /I ${CMAKE_SOURCE_DIR}/src ${defines} /Vn ${symbol} /Fh ${header}
             ${CMAKE_SOURCE_DIR}/src/${file}
     DEPENDS src/${file} ${SHADER_INCLUDES}
     VERBATIM)
@@ -65,7 +65,7 @@ function(dxil_shader symbol file profile entry)
   add_custom_command(
     OUTPUT ${header}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
-    COMMAND ${DXC} -nologo -T ${profile} -E ${entry} -O3 -HV 2018 ${defines} -Vn ${symbol} -Fh ${header}
+    COMMAND ${DXC} -nologo -T ${profile} -E ${entry} -O3 -HV 2018 -I ${CMAKE_SOURCE_DIR}/src ${defines} -Vn ${symbol} -Fh ${header}
             ${CMAKE_SOURCE_DIR}/src/${file}
     DEPENDS src/${file} ${SHADER_INCLUDES}
     VERBATIM)
@@ -78,7 +78,7 @@ function(dxil_library symbol file)
   add_custom_command(
     OUTPUT ${header}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_DIR}
-    COMMAND ${DXC} -nologo -T lib_6_3 -O3 -HV 2018 -Vn ${symbol} -Fh ${header} ${CMAKE_SOURCE_DIR}/src/${file}
+    COMMAND ${DXC} -nologo -T lib_6_3 -O3 -HV 2018 -I ${CMAKE_SOURCE_DIR}/src -Vn ${symbol} -Fh ${header} ${CMAKE_SOURCE_DIR}/src/${file}
     DEPENDS src/${file} src/blue_noise.hlsli
     VERBATIM)
   set(SHADER_HEADERS ${SHADER_HEADERS} ${header} PARENT_SCOPE)
@@ -115,6 +115,7 @@ shader(kSkinMotionResolveCs skin_motion.hlsl cs_5_0 Resolve)
 shader(kSkinMotionClearCs skin_motion.hlsl cs_5_0 Clear)
 shader(kSkinMotionAdvanceCs skin_motion.hlsl cs_5_0 Advance)
 shader(kUiAlphaCs ui_alpha.hlsl cs_5_0 main)
+shader(kRcasCs rcas.hlsl cs_5_0 main)
 # Ported grass shaders: per material a fused (default), an unfused and a static vertex shader (the latter two for cost
 # measurements), and the alpha-tested pixel shaders.
 foreach(variant FUSED UNFUSED STATIC)
@@ -147,12 +148,12 @@ configure_file(src/version.rc.in ${CMAKE_BINARY_DIR}/version.rc @ONLY)
 
 set(ERDLSS_RUNTIME_SOURCES src/descriptors.cpp src/dlss.cpp src/wind.cpp src/wind_port.cpp
             src/tree_dump.cpp src/engine_resolution.cpp src/render_scale.cpp src/stretch.cpp src/water_ssr.cpp src/taa_jitter.cpp src/rr_guides.cpp src/ao_upscale.cpp
-            src/hw_breakpoints.cpp src/drs_probe.cpp src/rt_pipeline.cpp src/skin_motion.cpp src/dred.cpp src/object_blur.cpp src/reflex.cpp src/gpu_profiler.cpp src/frame_generation.cpp src/pre_lists.cpp)
+            src/hw_breakpoints.cpp src/drs_probe.cpp src/rt_pipeline.cpp src/skin_motion.cpp src/dred.cpp src/object_blur.cpp src/reflex.cpp src/gpu_profiler.cpp src/frame_generation.cpp src/pre_lists.cpp src/rcas.cpp)
 add_library(EldenRingDLSS SHARED src/addon.cpp ${ERDLSS_RUNTIME_SOURCES} ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
 target_include_directories(EldenRingDLSS PRIVATE src third_party/imgui ${SHADER_DIR})
 target_include_directories(EldenRingDLSS SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR} ${STREAMLINE_DIR}/include)
 target_link_libraries(EldenRingDLSS PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi)
+                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi version)
 set_target_properties(EldenRingDLSS PROPERTIES SUFFIX ".addon64")
 
 # Development tool: times DLSS outside the game (tools/dlss_bench/dlss_bench.cpp).
@@ -175,6 +176,6 @@ if(ERDLSS_BUILD_TESTS)
   target_include_directories(erdlss_regressions SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR}
                              ${STREAMLINE_DIR}/include)
   target_link_libraries(erdlss_regressions PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                        ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi)
+                        ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi version)
   add_test(NAME addon_regressions COMMAND erdlss_regressions)
 endif()

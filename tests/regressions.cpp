@@ -889,6 +889,95 @@ void CheckStretchAndBlur() {
     Check(std::fabs(r_edge - 3.0f) < 0.05f, "emissive right edge clamped to 3.0 with zero subrect bleed");
   }
 
+  // HDR-safe RCAS GPU test on R16G16B16A16_FLOAT with SharedSrvRing (verifies sharpening, flat invariance, HDR safety).
+  {
+    erdlss::Rcas rcas;
+    Check(rcas.Init(device.Get(), &ring), "Rcas::Init with SharedSrvRing");
+    auto hdr_tex = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rcas_rtv;
+    D3D12_DESCRIPTOR_HEAP_DESC rhd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    Check(SUCCEEDED(device->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rcas_rtv))), "rcas rtv heap");
+    const D3D12_CPU_DESCRIPTOR_HANDLE rcas_r0 = rcas_rtv->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(hdr_tex.Get(), nullptr, rcas_r0);
+
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset list for RCAS");
+    const float bg[4] = {0.25f, 0.25f, 0.25f, 0.75f};
+    const float mid_px[4] = {0.60f, 0.60f, 0.60f, 0.75f};
+    const float hdr_px[4] = {2.00f, 2.00f, 2.00f, 0.75f};
+    const D3D12_RECT mid_rect = {16, 16, 17, 17};
+    const D3D12_RECT hdr_rect = {32, 16, 33, 17};
+    list->ClearRenderTargetView(rcas_r0, bg, 0, nullptr);
+    list->ClearRenderTargetView(rcas_r0, mid_px, 1, &mid_rect);
+    list->ClearRenderTargetView(rcas_r0, hdr_px, 1, &hdr_rect);
+    const D3D12_RESOURCE_BARRIER to_uav =
+        erdlss::Transition(hdr_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1, &to_uav);
+
+    ID3D12Resource* const sharp =
+        rcas.Run(list.Get(), hdr_tex.Get(), kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, 0.85f, true, 1);
+    Check(sharp != nullptr, "Rcas::Run must return sharpened output");
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT rcas_fp = {};
+    UINT64 rcas_bytes = 0;
+    const D3D12_RESOURCE_DESC sdesc = sharp->GetDesc();
+    device->GetCopyableFootprints(&sdesc, 0, 1, 0, &rcas_fp, nullptr, nullptr, &rcas_bytes);
+    Microsoft::WRL::ComPtr<ID3D12Resource> rcas_rb;
+    D3D12_HEAP_PROPERTIES rbhp = {D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC rbd = {};
+    rbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rbd.Width = rcas_bytes;
+    rbd.Height = 1;
+    rbd.DepthOrArraySize = 1;
+    rbd.MipLevels = 1;
+    rbd.SampleDesc.Count = 1;
+    rbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    Check(SUCCEEDED(device->CreateCommittedResource(&rbhp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&rcas_rb))),
+          "rcas readback buffer");
+    const D3D12_RESOURCE_BARRIER to_src =
+        erdlss::Transition(sharp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &to_src);
+    D3D12_TEXTURE_COPY_LOCATION src_loc = {sharp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+    D3D12_TEXTURE_COPY_LOCATION dst_loc = {rcas_rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {rcas_fp}};
+    list->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
+    Check(SUCCEEDED(list->Close()), "close RCAS list");
+    ID3D12CommandList* cl = list.Get();
+    queue->ExecuteCommandLists(1, &cl);
+    HANDLE ev2 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(ev2 != nullptr && SUCCEEDED(queue->Signal(fence.Get(), 2)) && SUCCEEDED(fence->SetEventOnCompletion(2, ev2)) &&
+              WaitForSingleObject(ev2, 10000) == WAIT_OBJECT_0,
+          "wait RCAS");
+    CloseHandle(ev2);
+
+    void* p = nullptr;
+    const D3D12_RANGE range = {0, static_cast<SIZE_T>(rcas_bytes)};
+    Check(SUCCEEDED(rcas_rb->Map(0, &range, &p)) && p != nullptr, "map RCAS readback");
+    auto read_rgba16f = [&](uint32_t x, uint32_t y) {
+      const auto* px = reinterpret_cast<const DirectX::PackedVector::HALF*>(
+          static_cast<const uint8_t*>(p) + y * rcas_fp.Footprint.RowPitch + x * 8);
+      return std::array<float, 4>{DirectX::PackedVector::XMConvertHalfToFloat(px[0]),
+                                  DirectX::PackedVector::XMConvertHalfToFloat(px[1]),
+                                  DirectX::PackedVector::XMConvertHalfToFloat(px[2]),
+                                  DirectX::PackedVector::XMConvertHalfToFloat(px[3])};
+    };
+    const auto flat = read_rgba16f(4, 4);
+    const auto mid = read_rgba16f(16, 16);
+    const auto hdr = read_rgba16f(32, 16);
+    rcas_rb->Unmap(0, nullptr);
+    Check(std::fabs(flat[0] - 0.25f) < 0.005f && std::fabs(flat[3] - 0.75f) < 0.005f,
+          "RCAS must leave flat regions and alpha unchanged");
+    Check(std::isfinite(mid[0]) && mid[0] > 0.62f && mid[0] < 1.2f,
+          "RCAS must sharpen mid-tone detail without clipping");
+    Check(std::isfinite(hdr[0]) && hdr[0] > 2.05f && hdr[0] < 5.0f,
+          "RCAS in perceptual HDR mode must sharpen bright speculars safely without NaN/ringing");
+
+    rcas.Trim(700, false);
+    rcas.Trim(710, false);
+    rcas.Shutdown();
+  }
+
   uint64_t debug_errors = 0;
   if (info_queue) {
     const UINT64 n = info_queue->GetNumStoredMessages();
@@ -904,12 +993,13 @@ void CheckStretchAndBlur() {
       }
     }
   }
-  Check(debug_errors == 0, "Stretch + ObjectBlur + SharedSrvRing must produce zero D3D12 Debug Layer errors");
+  Check(debug_errors == 0, "Stretch + ObjectBlur + RCAS + SharedSrvRing must produce zero D3D12 Debug Layer errors");
   blur.Shutdown();
   stretch.Shutdown();
   ring.Shutdown();
-  std::printf("stretch+blur GPU checked: D32S8/D32/R16G16/R11G11B10(bilinear)+ObjectBlur+SharedSrvRing, debug layer %s\n",
-              validated ? "on (0 errors)" : "off");
+  std::printf(
+      "stretch+blur+rcas GPU checked: D32S8/D32/R16G16/R11G11B10+ObjectBlur+RCAS(HDR)+SharedSrvRing, debug layer %s\n",
+      validated ? "on (0 errors)" : "off");
 }
 
 // After a game update: the version-specific lookups (the TAA filter's vtable through the RTTI, the resolution
@@ -966,6 +1056,27 @@ void CheckTelemetryAndVramGuard() {
   g_vram_guard_ssr_paused = true;
   Check(!SsrWanted() && g_config.water_reflections, "VRAM Guard pause must suppress SsrWanted without mutating config");
   g_vram_guard_ssr_paused = false;
+
+  // Auto-DRS hysteresis controller tests.
+  erdlss::AutoDrsController drs;
+  float s = 0.75f;
+  // Within deadband [67..75] for target 70 -> no change.
+  s = drs.Update(true, 69.0f, 70.0f, s, 0.58f, 0.80f, 1000);
+  Check(std::fabs(s - 0.75f) < 0.001f, "Auto-DRS must hold steady inside deadband");
+  // Drop below target - 3 -> steps down by 0.04.
+  s = drs.Update(true, 64.0f, 70.0f, s, 0.58f, 0.80f, 1200);
+  Check(std::fabs(s - 0.71f) < 0.001f, "Auto-DRS must step down when FPS drops below target");
+  // Cooldown prevents immediate second drop within 500 ms.
+  const float s_cool = drs.Update(true, 60.0f, 70.0f, s, 0.58f, 0.80f, 1400);
+  Check(std::fabs(s_cool - s) < 0.001f, "Auto-DRS must respect drop cooldown");
+  // Recovery waits 1500 ms and steps up gently by 0.02.
+  Check(std::fabs(drs.Update(true, 80.0f, 70.0f, s, 0.58f, 0.80f, 2200) - s) < 0.001f,
+        "Auto-DRS recovery must respect 1.5s raise cooldown");
+  s = drs.Update(true, 80.0f, 70.0f, s, 0.58f, 0.80f, 2800);
+  Check(std::fabs(s - 0.73f) < 0.001f, "Auto-DRS must step up gently once FPS recovers");
+  // Inactive (loading/menu) must leave scale untouched.
+  Check(std::fabs(drs.Update(false, 20.0f, 70.0f, s, 0.58f, 0.80f, 5000) - s) < 0.001f,
+        "Auto-DRS must not adjust scale while inactive");
 }
 }  // namespace
 

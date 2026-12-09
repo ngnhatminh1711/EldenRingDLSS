@@ -71,8 +71,12 @@ class FrameGeneration {
   bool generating() const { return generating_.load(std::memory_order_relaxed); }
   uint32_t presented_multiplier() const { return presented_multiplier_.load(std::memory_order_relaxed); }
 
-  // Reflex low-latency mode; on regardless while frame generation runs.
-  void SetReflex(bool on) { reflex_ = on; }
+  // Reflex low-latency mode: 0 off, 1 on, 2 on + boost (at least 1 while frame generation runs).
+  void SetReflex(int mode) { reflex_.store(mode < 0 ? 0 : (mode > 2 ? 2 : mode), std::memory_order_relaxed); }
+  // Optional Reflex base-FPS limiter (0 = unlimited, 30..240 = base rendered FPS cap via frameLimitUs).
+  void SetFpsLimit(uint32_t fps) { fps_limit_.store(fps, std::memory_order_relaxed); }
+  // Live median PC render latency (ms) reported by Streamline's Reflex state (0.0f if unavailable).
+  float pc_latency_ms() const { return pc_latency_ms_.load(std::memory_order_relaxed); }
 
   // At the TAA: the frame's camera and its depth and motion vectors.
   void TagScene(const FgSceneInputs& in);
@@ -109,7 +113,9 @@ class FrameGeneration {
   std::wstring dir_, log_dir_;  // Streamline keeps pointers to its paths
   std::atomic<bool> loaded_{false};
   std::atomic<int> mode_{0};
-  std::atomic<bool> reflex_{false};
+  std::atomic<int> reflex_{0};          // 0 off, 1 on, 2 on + boost
+  std::atomic<uint32_t> fps_limit_{0};  // 0 unlimited, else base FPS cap
+  std::atomic<float> pc_latency_ms_{0.0f};
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged
   std::atomic<uint32_t> ui_frame_{0};       // the frame whose UI images were tagged
@@ -128,6 +134,7 @@ class FrameGeneration {
   int applied_mode_ = -2;  // last options sent (-2: none yet)
   uint32_t applied_generated_ = 0;
   int applied_reflex_ = -1;
+  uint32_t applied_limit_us_ = ~0u;
   uint32_t last_state_frame_ = 0;
   uint32_t window_frames_ = 0, window_scene_ = 0, window_ui_ = 0;  // presents since the last state, with each input
   bool inputs_logged_ = false;

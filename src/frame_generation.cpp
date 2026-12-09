@@ -51,6 +51,7 @@ struct Api {
   PFun_slDLSSGGetState* dlssg_state = nullptr;
   PFun_slDLSSGSetOptions* dlssg_options = nullptr;
   PFun_slReflexSetOptions* reflex_options = nullptr;
+  PFun_slReflexGetState* reflex_state = nullptr;
   PFun_slReflexSleep* reflex_sleep = nullptr;
   PFun_slPCLSetMarker* marker = nullptr;
 };
@@ -589,6 +590,11 @@ bool FrameGeneration::Init(ID3D12Device* device, const std::wstring& dir, const 
   feature(sl::kFeatureReflex, &g_sl.reflex_sleep, "slReflexSleep");
   feature(sl::kFeaturePCL, &g_sl.marker, "slPCLSetMarker");
   if (!found) return fail("Streamline's DLSS-G, Reflex or PCL functions are missing", true);
+  {
+    void* addr = nullptr;
+    if (g_sl.function(sl::kFeatureReflex, "slReflexGetState", addr) == sl::Result::eOk && addr != nullptr)
+      g_sl.reflex_state = reinterpret_cast<PFun_slReflexGetState*>(addr);
+  }
 
   ID3D12Device* proxy = device;
   r = g_sl.upgrade(reinterpret_cast<void**>(&proxy));
@@ -606,8 +612,10 @@ bool FrameGeneration::Init(ID3D12Device* device, const std::wstring& dir, const 
   }
   sl::ReflexOptions reflex;  // Streamline wants its Reflex options set at least once
   reflex.mode = sl::ReflexMode::eOff;
+  reflex.frameLimitUs = 0;
   g_sl.reflex_options(reflex);
   applied_reflex_ = 0;
+  applied_limit_us_ = 0;
   g_routing = true;
   loaded_ = true;
   g_starting = false;
@@ -662,6 +670,9 @@ void FrameGeneration::Shutdown() {
   std::lock_guard lock(state_mutex_);
   generating_.store(false, std::memory_order_relaxed);
   presented_multiplier_.store(1, std::memory_order_relaxed);
+  pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
+  applied_limit_us_ = ~0u;
+  g_sl.reflex_state = nullptr;
   status_ = "shut down";
   state_text_.clear();
 }
@@ -1019,12 +1030,21 @@ void FrameGeneration::BeforePresent() {
   if (!loaded_.load(std::memory_order_relaxed)) return;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   const int mode = mode_.load(std::memory_order_relaxed);
-  // Reflex: DLSS-G requires its low-latency mode; set it before the options so a change applies together.
-  const int reflex = reflex_.load(std::memory_order_relaxed) || mode != 0 ? 1 : 0;
-  if (reflex != applied_reflex_) {
+  // Reflex: DLSS-G requires low-latency mode (keeps Boost if requested); frameLimitUs works independently.
+  const int req_reflex = reflex_.load(std::memory_order_relaxed);
+  const int reflex = mode != 0 ? std::max(req_reflex, 1) : req_reflex;
+  const uint32_t fps_cap = fps_limit_.load(std::memory_order_relaxed);
+  const uint32_t limit_us = fps_cap > 0 ? (1000000u / std::clamp(fps_cap, 30u, 240u)) : 0u;
+  if (reflex != applied_reflex_ || limit_us != applied_limit_us_) {
     sl::ReflexOptions options;
-    options.mode = reflex != 0 ? sl::ReflexMode::eLowLatency : sl::ReflexMode::eOff;
-    if (g_sl.reflex_options(options) == sl::Result::eOk) applied_reflex_ = reflex;
+    options.mode = reflex == 2   ? sl::ReflexMode::eLowLatencyWithBoost
+                   : reflex == 1 ? sl::ReflexMode::eLowLatency
+                                 : sl::ReflexMode::eOff;
+    options.frameLimitUs = limit_us;
+    if (g_sl.reflex_options(options) == sl::Result::eOk) {
+      applied_reflex_ = reflex;
+      applied_limit_us_ = limit_us;
+    }
   }
   if (g_attached.load(std::memory_order_relaxed)) {
     if (!caps_known_) {  // the GPU's maximum multiplier, before the first options
@@ -1077,7 +1097,8 @@ void FrameGeneration::BeforePresent() {
       if (!ui_busy_) ReleaseUiTargets();
     }
   }
-  if (mode != 0 || reflex != 0 || applied_mode_ > 0 || applied_mode_ == -1 || applied_reflex_ != 0) {
+  if (mode != 0 || reflex != 0 || limit_us != 0 || applied_mode_ > 0 || applied_mode_ == -1 ||
+      applied_reflex_ != 0 || applied_limit_us_ != 0) {
     Marker(static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd), frame);
     Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentStart), frame);
   }
@@ -1086,8 +1107,10 @@ void FrameGeneration::BeforePresent() {
 void FrameGeneration::AfterPresent() {
   if (!loaded_.load(std::memory_order_relaxed)) return;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
-  const bool active = mode_.load(std::memory_order_relaxed) != 0 || reflex_.load(std::memory_order_relaxed) ||
-                      applied_mode_ > 0 || applied_mode_ == -1 || applied_reflex_ != 0;
+  const bool active = mode_.load(std::memory_order_relaxed) != 0 ||
+                      reflex_.load(std::memory_order_relaxed) != 0 ||
+                      fps_limit_.load(std::memory_order_relaxed) != 0 || applied_mode_ > 0 || applied_mode_ == -1 ||
+                      applied_reflex_ != 0 || applied_limit_us_ != 0;
   if (active) Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentEnd), frame);
   const uint32_t next = frame + 1;
   frame_.store(next, std::memory_order_relaxed);
@@ -1097,34 +1120,56 @@ void FrameGeneration::AfterPresent() {
     if (auto* const token = static_cast<sl::FrameToken*>(Token(next))) g_sl.reflex_sleep(*token);
     Marker(static_cast<uint32_t>(sl::PCLMarker::eSimulationStart), next);
 
-    if (g_attached.load(std::memory_order_relaxed) && next - last_state_frame_ >= 30) {
+    if (next - last_state_frame_ >= 30) {
       last_state_frame_ = next;
-      sl::DLSSGState state;
-      if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
-        max_generated_ = std::max(1u, state.numFramesToGenerateMax);
-        dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
-        presented_multiplier_.store(std::max(1u, state.numFramesActuallyPresented), std::memory_order_relaxed);
-        // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
-        char text[256];
-        std::snprintf(text, sizeof(text),
-                      "%s, %u frames shown per rendered frame, up to %ux%s, status 0x%x; inputs in the last %u frames: "
-                      "scene %u, UI %u",
-                      applied_mode_ == 0 ? "not generating" : "generating", state.numFramesActuallyPresented,
-                      state.numFramesToGenerateMax + 1, dynamic_supported_.load() ? " (dynamic available)" : "",
-                      static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_);
-        window_frames_ = window_scene_ = window_ui_ = 0;
-        // In the log at the start, whenever DLSS-G's status changes, and every 3000 frames.
-        static uint32_t logged_status = ~0u;
-        ++state_updates_;
-        if (static_cast<uint32_t>(state.status) != logged_status || state_updates_ <= 5 || state_updates_ % 100 == 0) {
-          logged_status = static_cast<uint32_t>(state.status);
-          Log(logged_status == 0 ? 3 : 2, std::string("Frame generation: DLSS-G state ") + text + ".");
+      // Query live PC latency from Streamline's Reflex state on the presenting thread (non-thread-safe API).
+      if (g_sl.reflex_state != nullptr) {
+        static sl::ReflexState rstate;
+        rstate = sl::ReflexState{};
+        if (g_sl.reflex_state(rstate) == sl::Result::eOk && rstate.latencyReportAvailable) {
+          double vals[sl::kReflexFrameReportCount];
+          size_t n = 0;
+          for (const auto& f : rstate.frameReport) {
+            if (f.frameID == 0 || f.simStartTime == 0 || f.gpuRenderEndTime <= f.simStartTime) continue;
+            const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
+            if (ms > 0.1 && ms < 500.0 && n < sl::kReflexFrameReportCount) vals[n++] = ms;
+          }
+          if (n > 0) {
+            std::nth_element(vals, vals + n / 2, vals + n);
+            pc_latency_ms_.store(static_cast<float>(vals[n / 2]), std::memory_order_relaxed);
+          }
         }
-        std::lock_guard lock(state_mutex_);
-        state_text_ = text;
-        status_ = "running";
+      }
+      if (g_attached.load(std::memory_order_relaxed)) {
+        sl::DLSSGState state;
+        if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
+          max_generated_ = std::max(1u, state.numFramesToGenerateMax);
+          dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+          presented_multiplier_.store(std::max(1u, state.numFramesActuallyPresented), std::memory_order_relaxed);
+          // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
+          char text[256];
+          std::snprintf(text, sizeof(text),
+                        "%s, %u frames shown per rendered frame, up to %ux%s, status 0x%x; inputs in the last %u frames: "
+                        "scene %u, UI %u",
+                        applied_mode_ == 0 ? "not generating" : "generating", state.numFramesActuallyPresented,
+                        state.numFramesToGenerateMax + 1, dynamic_supported_.load() ? " (dynamic available)" : "",
+                        static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_);
+          window_frames_ = window_scene_ = window_ui_ = 0;
+          // In the log at the start, whenever DLSS-G's status changes, and every 3000 frames.
+          static uint32_t logged_status = ~0u;
+          ++state_updates_;
+          if (static_cast<uint32_t>(state.status) != logged_status || state_updates_ <= 5 || state_updates_ % 100 == 0) {
+            logged_status = static_cast<uint32_t>(state.status);
+            Log(logged_status == 0 ? 3 : 2, std::string("Frame generation: DLSS-G state ") + text + ".");
+          }
+          std::lock_guard lock(state_mutex_);
+          state_text_ = text;
+          status_ = "running";
+        }
       }
     }
+  } else {
+    pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
   }
   if (has_retired_.load(std::memory_order_relaxed)) {
     std::lock_guard lock(ui_mutex_);
@@ -1142,7 +1187,9 @@ void FrameGeneration::AfterPresent() {
 
 void FrameGeneration::OnSubmit() {
   if (!loaded_.load(std::memory_order_relaxed)) return;
-  if (mode_.load(std::memory_order_relaxed) == 0 && !reflex_.load(std::memory_order_relaxed)) return;
+  if (mode_.load(std::memory_order_relaxed) == 0 && reflex_.load(std::memory_order_relaxed) == 0 &&
+      fps_limit_.load(std::memory_order_relaxed) == 0)
+    return;
   if (submit_marked_.load(std::memory_order_relaxed) || submit_marked_.exchange(true, std::memory_order_relaxed))
     return;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);

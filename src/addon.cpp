@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winver.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
@@ -54,6 +55,7 @@
 #include "kVegetationMaskCs.h"
 #include "gpu_profiler.hpp"
 #include "object_blur.hpp"
+#include "rcas.hpp"
 #include "reflex.hpp"
 #include "tree_dump.hpp"
 #include "water_ssr.hpp"
@@ -267,13 +269,20 @@ struct Config {
   bool npc_motion = false;
   // Object-only motion blur (object_blur.hpp): the game's motion blur without the camera's motion.
   bool object_blur = false;
-  bool reflex = false;  // NVIDIA Reflex low-latency mode, injected at the present (reflex.hpp)
+  int reflex = 0;          // NVIDIA Reflex low-latency mode: 0 off, 1 on, 2 on + boost
+  int reflex_fps_cap = 0;  // Optional Reflex hardware base-FPS limiter (0 = unlimited, 30..240)
   // DLSS Frame Generation (frame_generation.hpp): 0 off (Streamline is not loaded), 2 to 6 the frame multiplier, -1
   // dynamic. Loading Streamline is decided at startup; the multiplier can change while the game runs.
   int frame_generation = 0;
   // While upscaling, the water's screen-space reflections at the size the game uses at a 100% render scale
   // (water_ssr.hpp) instead of its share of it.
   bool water_reflections = true;
+  bool rcas_sharpen = false;   // HDR-safe FidelityFX RCAS sharpening compute pass on DLSS output
+  float rcas_strength = 0.45f; // [0.0..1.0]
+  bool auto_drs = false;       // Automatic Dynamic Resolution Scaling targeting a base rendered FPS
+  int auto_drs_target_fps = 70;
+  float auto_drs_min = 0.58f;
+  float auto_drs_max = 0.80f;
   bool dred = false;  // development: D3D12 crash breadcrumbs (dred.hpp), read at startup
   bool flip_jitter_x = false;
   bool flip_jitter_y = false;
@@ -287,6 +296,8 @@ struct Config {
   bool show_hud = false;
   int hud_corner = 0;  // 0: top-left, 1: top-right, 2: bottom-left, 3: bottom-right
   bool hud_graph = true;
+  bool hud_compact = false;    // single-line minimal HUD bar
+  bool hud_auto_hide = false;  // hide HUD automatically during menus / loading screens
   float hud_opacity = 0.68f;
   bool show_toasts = true;
   bool vram_guard = false;
@@ -296,7 +307,23 @@ struct Config {
 constexpr float kMinRenderScale = 0.33f;
 
 Config g_config;
-int g_last_fg_mode = 2;  // remembered non-zero Frame Generation mode for live F11 toggle
+int g_last_fg_mode = 2;          // remembered non-zero Frame Generation mode for live F11 toggle
+float g_manual_render_scale = 1.0f;  // user's saved manual scale (preserved while Auto-DRS varies render_scale)
+bool g_profile_saved[3] = {};    // cached presence of [Profile1]..[Profile3] in EldenRingDLSS.ini
+
+struct DllVersions {
+  std::string dlss;
+  std::string dlssd;
+  std::string fg;
+};
+DllVersions g_dll_versions;
+
+// HDR-safe RCAS sharpening pass (protected by g_dlss_mutex) and Auto-DRS state.
+erdlss::Rcas g_rcas;
+erdlss::AutoDrsController g_auto_drs;
+std::atomic<float> g_dlss_min_scale{0.50f};
+std::atomic<uint64_t> g_last_scene_frame{0};
+std::atomic<float> g_pc_latency_ms{0.0f};
 
 // Telemetry, DXGI VRAM monitor, VRAM Guard, Toast notifications, and in-UI GPU profiler state.
 std::mutex g_dxgi_mutex;
@@ -766,6 +793,33 @@ void SetRenderScale(float scale) {
   if (g_config.render_scale < 1.0f) g_track_resource_states = true;
 }
 
+void ApplyReflexSettings() {
+  const int mode = std::clamp(g_config.reflex, 0, 2);
+  const uint32_t cap =
+      g_config.reflex_fps_cap > 0 ? static_cast<uint32_t>(std::clamp(g_config.reflex_fps_cap, 30, 240)) : 0u;
+  if (g_fg.loaded()) {
+    g_fg.SetReflex(mode);
+    g_fg.SetFpsLimit(cap);
+  } else if (g_nvidia_ready) {
+    g_reflex.SetMode(mode, cap);
+  }
+}
+
+std::string QueryDllVersion(const fs::path& path) {
+  DWORD dummy = 0;
+  const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
+  if (size == 0) return "not found";
+  std::vector<BYTE> data(size);
+  if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return "unknown";
+  VS_FIXEDFILEINFO* info = nullptr;
+  UINT len = 0;
+  if (!VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &len) || info == nullptr) return "unknown";
+  char buf[48];
+  std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+                HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS));
+  return buf;
+}
+
 void ShowToast(std::string message) {
   if (!g_config.show_toasts || message.empty()) return;
   const uint64_t now = GetTickCount64();
@@ -822,10 +876,21 @@ void LoadConfig() {
   g_config.wind_trees = ReadInt(L"WindTrees", 1) != 0;
   g_config.npc_motion = ReadInt(L"NpcMotion", 0) != 0;
   g_config.object_blur = ReadInt(L"ObjectBlur", 0) != 0;
-  g_config.reflex = ReadInt(L"Reflex", 0) != 0;
+  g_config.reflex = std::clamp(ReadInt(L"Reflex", 0), 0, 2);
+  const int fps_cap = ReadInt(L"ReflexFpsCap", 0);
+  g_config.reflex_fps_cap = fps_cap <= 0 ? 0 : std::clamp(fps_cap, 30, 240);
   const int frame_generation = ReadInt(L"FrameGeneration", 0);
   g_config.frame_generation = frame_generation < 0 ? -1 : frame_generation < 2 ? 0 : std::min(frame_generation, 6);
   g_config.water_reflections = ReadInt(L"WaterReflections", 1) != 0;
+  g_config.rcas_sharpen = ReadInt(L"RcasSharpen", 0) != 0;
+  g_config.rcas_strength = std::clamp(ReadFloat(L"RcasStrength", 0.45f), 0.0f, 1.0f);
+  g_config.auto_drs = ReadInt(L"AutoDrs", 0) != 0;
+  g_config.auto_drs_target_fps = std::clamp(ReadInt(L"AutoDrsTargetFps", 70), 30, 180);
+  g_config.auto_drs_min = std::clamp(ReadFloat(L"AutoDrsMin", 0.58f), 0.50f, 0.90f);
+  g_config.auto_drs_max = std::clamp(ReadFloat(L"AutoDrsMax", 0.80f), g_config.auto_drs_min, 0.95f);
+  g_manual_render_scale = g_config.render_scale.load();
+  if (g_config.auto_drs)
+    g_config.render_scale = std::clamp(g_manual_render_scale, g_config.auto_drs_min, g_config.auto_drs_max);
   g_npc_stage = std::clamp(ReadInt(L"NpcStage", 3), 1, 3);
   g_config.dred = ReadInt(L"Dred", 0) != 0;
   g_config.ray_reconstruction = ReadInt(L"RayReconstruction", 0) != 0;
@@ -842,18 +907,26 @@ void LoadConfig() {
   g_config.show_hud = ReadInt(L"ShowHud", 0) != 0;
   g_config.hud_corner = std::clamp(ReadInt(L"HudCorner", 0), 0, 3);
   g_config.hud_graph = ReadInt(L"HudGraph", 1) != 0;
+  g_config.hud_compact = ReadInt(L"HudCompact", 0) != 0;
+  g_config.hud_auto_hide = ReadInt(L"HudAutoHide", 0) != 0;
   g_config.hud_opacity = std::clamp(ReadFloat(L"HudOpacity", 0.68f), 0.15f, 0.95f);
   g_config.show_toasts = ReadInt(L"ShowToasts", 1) != 0;
   g_config.vram_guard = ReadInt(L"VramGuard", 0) != 0;
   g_config.vram_guard_pct = std::clamp(ReadInt(L"VramGuardPercent", 92), 80, 98);
   if (g_config.frame_generation != 0) g_last_fg_mode = g_config.frame_generation;
-  g_track_resource_states = g_config.render_scale < 1.0f || g_config.object_blur || g_config.frame_generation != 0;
+  for (int slot = 1; slot <= 3; ++slot) {
+    wchar_t sec[16];
+    std::swprintf(sec, 16, L"Profile%d", slot);
+    g_profile_saved[slot - 1] = GetPrivateProfileIntW(sec, L"Saved", 0, g_ini_path.c_str()) != 0;
+  }
+  g_track_resource_states = g_config.render_scale < 1.0f || g_config.auto_drs || g_config.object_blur ||
+                            g_config.frame_generation != 0;
 }
 
 void SaveConfig() {
   WriteInt(L"Enabled", g_config.enabled);
   WriteInt(L"Preset", g_config.preset);
-  WriteFloat(L"RenderScale", g_config.render_scale);
+  WriteFloat(L"RenderScale", g_config.auto_drs ? g_manual_render_scale : g_config.render_scale.load());
   WriteInt(L"ToggleKey", g_config.toggle_key);
   WriteInt(L"GameSharpening", g_config.game_sharpening);
   WriteFloat(L"SharpenStrength", g_config.sharpen_strength);
@@ -869,8 +942,15 @@ void SaveConfig() {
   WriteInt(L"NpcMotion", g_config.npc_motion);
   WriteInt(L"ObjectBlur", g_config.object_blur);
   WriteInt(L"Reflex", g_config.reflex);
+  WriteInt(L"ReflexFpsCap", g_config.reflex_fps_cap);
   WriteInt(L"FrameGeneration", g_config.frame_generation);
   WriteInt(L"WaterReflections", g_config.water_reflections);
+  WriteInt(L"RcasSharpen", g_config.rcas_sharpen);
+  WriteFloat(L"RcasStrength", g_config.rcas_strength);
+  WriteInt(L"AutoDrs", g_config.auto_drs);
+  WriteInt(L"AutoDrsTargetFps", g_config.auto_drs_target_fps);
+  WriteFloat(L"AutoDrsMin", g_config.auto_drs_min);
+  WriteFloat(L"AutoDrsMax", g_config.auto_drs_max);
   WriteInt(L"RayReconstruction", g_config.ray_reconstruction);
   WriteInt(L"WindTreeCapacity", g_config.wind_tree_capacity);
   WriteInt(L"FlipJitterX", g_config.flip_jitter_x);
@@ -884,10 +964,94 @@ void SaveConfig() {
   WriteInt(L"ShowHud", g_config.show_hud);
   WriteInt(L"HudCorner", g_config.hud_corner);
   WriteInt(L"HudGraph", g_config.hud_graph);
+  WriteInt(L"HudCompact", g_config.hud_compact);
+  WriteInt(L"HudAutoHide", g_config.hud_auto_hide);
   WriteFloat(L"HudOpacity", g_config.hud_opacity);
   WriteInt(L"ShowToasts", g_config.show_toasts);
   WriteInt(L"VramGuard", g_config.vram_guard);
   WriteInt(L"VramGuardPercent", g_config.vram_guard_pct);
+}
+
+void SaveUserProfile(int slot) {
+  if (slot < 1 || slot > 3) return;
+  wchar_t sec[16];
+  std::swprintf(sec, 16, L"Profile%d", slot);
+  auto wi = [&](const wchar_t* k, int v) {
+    WritePrivateProfileStringW(sec, k, std::to_wstring(v).c_str(), g_ini_path.c_str());
+  };
+  auto wf = [&](const wchar_t* k, float v) {
+    wchar_t t[32];
+    std::swprintf(t, 32, L"%.2f", v);
+    WritePrivateProfileStringW(sec, k, t, g_ini_path.c_str());
+  };
+  wi(L"Saved", 1);
+  wi(L"Enabled", g_config.enabled ? 1 : 0);
+  wi(L"RayReconstruction", g_config.ray_reconstruction ? 1 : 0);
+  wf(L"RenderScale", g_config.auto_drs ? g_manual_render_scale : g_config.render_scale.load());
+  wi(L"Preset", g_config.preset);
+  wi(L"WaterReflections", g_config.water_reflections ? 1 : 0);
+  wi(L"RcasSharpen", g_config.rcas_sharpen ? 1 : 0);
+  wf(L"RcasStrength", g_config.rcas_strength);
+  wi(L"GameSharpening", g_config.game_sharpening ? 1 : 0);
+  wf(L"SharpenStrength", g_config.sharpen_strength);
+  wi(L"ChromaticAberration", g_config.chromatic_aberration ? 1 : 0);
+  wi(L"WindMotion", g_config.wind_motion ? 1 : 0);
+  wi(L"WindTrees", g_config.wind_trees ? 1 : 0);
+  wi(L"NpcMotion", g_config.npc_motion ? 1 : 0);
+  wi(L"ObjectBlur", g_config.object_blur ? 1 : 0);
+  wi(L"AutoDrs", g_config.auto_drs ? 1 : 0);
+  wi(L"AutoDrsTargetFps", g_config.auto_drs_target_fps);
+  wf(L"AutoDrsMin", g_config.auto_drs_min);
+  wf(L"AutoDrsMax", g_config.auto_drs_max);
+  g_profile_saved[slot - 1] = true;
+  ShowToast("Saved Profile " + std::to_string(slot));
+}
+
+void LoadUserProfile(int slot) {
+  if (slot < 1 || slot > 3 || !g_profile_saved[slot - 1]) {
+    ShowToast("Profile " + std::to_string(slot) + " is empty");
+    return;
+  }
+  wchar_t sec[16];
+  std::swprintf(sec, 16, L"Profile%d", slot);
+  auto ri = [&](const wchar_t* k, int fb) {
+    return static_cast<int>(GetPrivateProfileIntW(sec, k, fb, g_ini_path.c_str()));
+  };
+  auto rf = [&](const wchar_t* k, float fb) {
+    wchar_t t[32] = {};
+    GetPrivateProfileStringW(sec, k, L"", t, 32, g_ini_path.c_str());
+    wchar_t* end = nullptr;
+    const float v = std::wcstof(t, &end);
+    return end != t ? v : fb;
+  };
+  SetDlssEnabled(ri(L"Enabled", 1) != 0);
+  const bool rr = ri(L"RayReconstruction", 0) != 0;
+  if (g_config.ray_reconstruction.load() != rr) SetRayReconstruction(rr);
+  const float scale = std::clamp(rf(L"RenderScale", 1.0f), kMinRenderScale, 1.0f);
+  g_manual_render_scale = scale;
+  const int preset = ri(L"Preset", 0);
+  if (g_config.preset != preset) {
+    g_config.preset = preset;
+    g_recreate = true;
+  }
+  g_config.water_reflections = ri(L"WaterReflections", 1) != 0;
+  g_config.rcas_sharpen = ri(L"RcasSharpen", 0) != 0;
+  g_config.rcas_strength = std::clamp(rf(L"RcasStrength", 0.45f), 0.0f, 1.0f);
+  g_config.game_sharpening = ri(L"GameSharpening", 0) != 0;
+  g_config.sharpen_strength = std::clamp(rf(L"SharpenStrength", 0.25f), 0.0f, 0.5f);
+  g_config.chromatic_aberration = ri(L"ChromaticAberration", 1) != 0;
+  g_config.wind_motion = ri(L"WindMotion", 0) != 0;
+  g_config.wind_trees = ri(L"WindTrees", 1) != 0;
+  g_config.npc_motion = ri(L"NpcMotion", 0) != 0;
+  SetObjectBlur(ri(L"ObjectBlur", 0) != 0);
+  g_config.auto_drs_target_fps = std::clamp(ri(L"AutoDrsTargetFps", 70), 30, 180);
+  g_config.auto_drs_min = std::clamp(rf(L"AutoDrsMin", 0.58f), 0.50f, 0.90f);
+  g_config.auto_drs_max = std::clamp(rf(L"AutoDrsMax", 0.80f), g_config.auto_drs_min, 0.95f);
+  g_config.auto_drs = ri(L"AutoDrs", 0) != 0;
+  g_auto_drs.Reset();
+  SetRenderScale(g_config.auto_drs ? std::clamp(scale, g_config.auto_drs_min, g_config.auto_drs_max) : scale);
+  SaveConfig();
+  ShowToast("Loaded Profile " + std::to_string(slot));
 }
 
 // --- Pass detection ----------------------------------------------------------------------------------------
@@ -2124,6 +2288,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
   };
   RrEvaluation rr_evaluation;
   const uint64_t draw = ++g_taa_draws;
+  g_last_scene_frame.store(g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
   if (state == nullptr || state->render_targets.empty()) return finish(false);
@@ -2200,8 +2365,12 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   if (!EnsureOutput(dev, width, height, td.texture.format)) return finish(false);
   const bool game_exposure = g_config.game_exposure && EnsureExposure(dev);
-  const uint32_t create_w = FeatureRenderSize(width, in_width, g_config.render_scale);
-  const uint32_t create_h = FeatureRenderSize(height, in_height, g_config.render_scale);
+  // When Auto-DRS is active, build the DLSS feature once at auto_drs_max (<= 0.95) so live scale changes inside
+  // [auto_drs_min, auto_drs_max] never recreate the feature or stall the GPU.
+  const float feature_scale =
+      g_config.auto_drs ? std::clamp(g_config.auto_drs_max, 0.50f, 0.95f) : g_config.render_scale.load();
+  const uint32_t create_w = FeatureRenderSize(width, in_width, feature_scale);
+  const uint32_t create_h = FeatureRenderSize(height, in_height, feature_scale);
   const bool render_settled = AtRequestedRenderSize(width, in_width, g_config.render_scale) &&
                               AtRequestedRenderSize(height, in_height, g_config.render_scale);
   // Ray Reconstruction once its guides exist (drawn at the light pass earlier in the frame).
@@ -2212,9 +2381,9 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
                        g_rr_guides.specular_albedo() != nullptr && RayTracingActive();
   if (g_dlss.has_feature() && (g_dlss.feature_rr() != want_rr || g_dlss.feature_width() != width ||
                                g_dlss.feature_height() != height ||
-                               g_dlss.feature_scale() != g_config.render_scale || !g_dlss.feature_hdr() ||
+                               std::fabs(g_dlss.feature_scale() - feature_scale) > 0.001f || !g_dlss.feature_hdr() ||
                                g_dlss.feature_auto_exposure() == game_exposure ||
-                               (render_settled && (in_width < width || in_height < height) &&
+                               (!g_config.auto_drs && render_settled && (in_width < width || in_height < height) &&
                                 (!g_dlss.accepts(in_width, in_height) ||
                                  g_dlss.feature_render_width() > in_width + kRenderSizeSlack ||
                                  g_dlss.feature_render_height() > in_height + kRenderSizeSlack)))) {
@@ -2223,7 +2392,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
   }
   if (!g_dlss.has_feature()) {
     const bool created =
-        g_dlss.Create(native, width, height, create_w, create_h, g_config.render_scale,
+        g_dlss.Create(native, width, height, create_w, create_h, feature_scale,
                       want_rr ? g_rr_preset.load() : g_config.preset, true, !game_exposure, want_rr);
     if (taa_dirty) RestoreTaaState(cmd_list, data);
     else RestoreState(cmd_list, data);
@@ -2231,9 +2400,10 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
       g_config.enabled = false;
       Log(reshade::log::level::error, g_dlss.status() + "; DLSS disabled.");
     } else {
+      g_dlss_min_scale.store(g_dlss.min_scale(), std::memory_order_relaxed);
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
-                                         std::to_string(g_config.render_scale) + ", preset " +
+                                         std::to_string(feature_scale) + ", preset " +
                                          std::to_string(g_config.preset) + ": " + g_dlss.status());
     }
     g_reset = true;
@@ -2305,7 +2475,18 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
   }
   rr_evaluation.Complete(g_dlss.feature_rr());
 
-  CopyResourceBatched(cmd_list, g_output, resource_usage::unordered_access, target, resource_usage::render_target);
+  resource copy_src = g_output;
+  if (g_config.rcas_sharpen && g_config.rcas_strength > 0.005f) {
+    auto* const native_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
+    if (g_rcas.ready() || g_rcas.Init(native_dev, &g_shared_srv_ring)) {
+      auto* const out_res = reinterpret_cast<ID3D12Resource*>(g_output.handle);
+      if (ID3D12Resource* const sharp = g_rcas.Run(native, out_res, width, height, out_res->GetDesc().Format,
+                                                   g_config.rcas_strength, true, g_frame.load())) {
+        copy_src = resource{reinterpret_cast<uint64_t>(sharp)};
+      }
+    }
+  }
+  CopyResourceBatched(cmd_list, copy_src, resource_usage::unordered_access, target, resource_usage::render_target);
   data.dlss_applied = true;
   // Upscaled: the passes after the TAA have to follow to full size (before the engine applies the scale, the frame is
   // already full size). The render scale is only held while DLSS keeps upscaling.
@@ -2410,12 +2591,23 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
   dl.frame_time_ms = g_frame_time_ms.load();
   erdlss::Marker(native, L"ERDLSS DLSS");
   const bool ok = g_dlss.Evaluate(native, dl);
+  resource copy_src = g_output;
+  if (ok && g_config.rcas_sharpen && g_config.rcas_strength > 0.005f) {
+    auto* const native_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
+    if (g_rcas.ready() || g_rcas.Init(native_dev, &g_shared_srv_ring)) {
+      auto* const out_res = reinterpret_cast<ID3D12Resource*>(g_output.handle);
+      if (ID3D12Resource* const sharp = g_rcas.Run(native, out_res, width, height, out_res->GetDesc().Format,
+                                                   g_config.rcas_strength, false, g_frame.load())) {
+        copy_src = resource{reinterpret_cast<uint64_t>(sharp)};
+      }
+    }
+  }
   RestoreState(cmd_list, data);
   if (!ok) {
     if (++g_failures == 1) Log(reshade::log::level::error, g_dlss.status());
     return;
   }
-  CopyResourceBatched(cmd_list, g_output, resource_usage::unordered_access, scene, scene_usage);
+  CopyResourceBatched(cmd_list, copy_src, resource_usage::unordered_access, scene, scene_usage);
   g_last_upscale = g_frame.load();
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
@@ -2546,7 +2738,8 @@ void StartNvidia(ID3D12Device* device) {
   if (g_fg.loaded()) {
     Log(reshade::log::level::info, "Reflex runs through Streamline (frame generation).");
   } else if (g_reflex.Init(device)) {
-    if (g_config.reflex) g_reflex.SetEnabled(true);
+    if (g_config.reflex != 0 || g_config.reflex_fps_cap != 0)
+      g_reflex.SetMode(g_config.reflex, static_cast<uint32_t>(std::max(0, g_config.reflex_fps_cap)));
     Log(reshade::log::level::info, "Reflex available; low-latency mode " + g_reflex.status() + ".");
   } else {
     Log(reshade::log::level::warning, "Reflex unavailable: " + g_reflex.status());
@@ -2580,6 +2773,7 @@ void StartFrameGeneration(ID3D12Device* device) {
   }
   g_fg.SetMode(g_config.frame_generation);
   g_fg.SetReflex(g_config.reflex);
+  g_fg.SetFpsLimit(static_cast<uint32_t>(std::max(0, g_config.reflex_fps_cap)));
 }
 
 void OnInitDevice(device* dev) {
@@ -2666,6 +2860,7 @@ void OnDestroyDevice(device* dev) {
     g_pre.Shutdown();
   }
   g_object_blur.Shutdown();
+  g_rcas.Shutdown();
   g_rr_guides.Shutdown();
   g_stretch.Shutdown();
   g_ao_upscale.Shutdown();
@@ -6325,20 +6520,44 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   // Frame-time push is 3 instructions; stats recompute (250 ms) and DXGI VRAM query (500 ms) only run when needed.
   const uint64_t now_ms = GetTickCount64();
   const bool overlay_recent = now_ms < g_overlay_last_ms.load(std::memory_order_relaxed) + 1500;
-  const bool need_telemetry = g_config.show_hud || overlay_recent;
-  const bool need_vram = need_telemetry || g_config.vram_guard;
+  const bool need_telemetry = g_config.show_hud || overlay_recent || g_config.auto_drs;
+  const bool need_vram = g_config.show_hud || overlay_recent || g_config.vram_guard;
   static uint64_t last_stats_ms = 0;
   static uint64_t last_vram_ms = 0;
   if (dt_ms > 0.0f && need_telemetry) {
-    std::lock_guard lock(g_telemetry_mutex);
-    g_ft_tracker.Push(dt_ms);
-    if (now_ms >= last_stats_ms + 250) {
-      g_ft_tracker.Recompute();
-      last_stats_ms = now_ms;
+    float avg_fps_now = 0.0f;
+    bool recomputed = false;
+    {
+      std::lock_guard lock(g_telemetry_mutex);
+      g_ft_tracker.Push(dt_ms);
+      if (now_ms >= last_stats_ms + 250) {
+        g_ft_tracker.Recompute();
+        avg_fps_now = g_ft_tracker.avg_fps;
+        last_stats_ms = now_ms;
+        recomputed = true;
+      }
+    }
+    if (recomputed && g_config.auto_drs && g_config.enabled) {
+      const uint64_t last_scene = g_last_scene_frame.load(std::memory_order_relaxed);
+      const bool in_scene = last_scene != 0 && frame <= last_scene + 30;
+      const float cur = g_config.render_scale.load();
+      const float floor_s = std::max(g_config.auto_drs_min, g_dlss_min_scale.load(std::memory_order_relaxed));
+      const float ceil_s = std::clamp(g_config.auto_drs_max, floor_s, 0.95f);
+      const float next = g_auto_drs.Update(in_scene, avg_fps_now, static_cast<float>(g_config.auto_drs_target_fps),
+                                           cur, floor_s, ceil_s, now_ms);
+      if (std::fabs(next - cur) > 0.005f) SetRenderScale(next);
     }
   }
   if (need_vram && now_ms >= last_vram_ms + 500) {
     last_vram_ms = now_ms;
+    if (g_config.show_hud || overlay_recent) {
+      float lat = 0.0f;
+      if (g_fg.loaded())
+        lat = g_fg.pc_latency_ms();
+      else if (g_nvidia_ready && (g_config.reflex != 0 || g_config.reflex_fps_cap != 0))
+        lat = g_reflex.QueryPcLatencyMs();
+      g_pc_latency_ms.store(lat, std::memory_order_relaxed);
+    }
     DXGI_QUERY_VIDEO_MEMORY_INFO mem_info = {};
     bool have_vram = false;
     {
@@ -6427,6 +6646,11 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
           break;
         }
       }
+      if (g_config.auto_drs) {
+        g_config.auto_drs = false;
+        g_auto_drs.Reset();
+      }
+      g_manual_render_scale = kCycleScales[next];
       SetRenderScale(kCycleScales[next]);
       SaveConfig();
       ShowToast(std::string("Render Scale: ") + kCycleNames[next]);
@@ -6471,6 +6695,10 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   if (g_rr_guides.ready()) g_rr_guides.Trim(frame, keep_rr);
   if (g_stretch.ready()) g_stretch.Trim(frame, g_config.enabled && g_config.render_scale < 1.0f);
   if (g_object_blur.ready()) g_object_blur.Trim(frame, g_config.object_blur);
+  if (g_rcas.ready()) {
+    std::lock_guard lock(g_dlss_mutex);
+    g_rcas.Trim(frame, g_config.enabled && g_config.rcas_sharpen);
+  }
   if (g_water_ssr.ready()) {
     std::lock_guard ssr_lock(g_ssr_mutex);
     g_water_ssr.Trim(frame, SsrWanted());
@@ -6872,13 +7100,10 @@ void OnReshadePresent(effect_runtime* runtime) {
              (g_skin.ready() ? g_skin.Stats(g_frame.load()) : "not running: " + g_skin.status()) + "; " +
              std::to_string(g_wind.skin_pipeline_count()) + " character pipelines, " +
              std::to_string(g_wind.skin_draws()) + " streamed draws so far; " + NpcDrawStats();
-  } else if (command == "reflex") {  // "reflex" alone reports; "reflex on|off" switches (and saves)
+  } else if (command == "reflex") {  // "reflex" alone reports; "reflex off|on|boost" switches (and saves)
     if (!arg.empty()) {
-      g_config.reflex = arg == "on";
-      if (g_fg.loaded())
-        g_fg.SetReflex(g_config.reflex);
-      else if (g_nvidia_ready)
-        g_reflex.SetEnabled(g_config.reflex);
+      g_config.reflex = arg == "boost" ? 2 : arg == "on" ? 1 : 0;
+      ApplyReflexSettings();
       SaveConfig();
     }
     result = g_fg.loaded()    ? "through Streamline: " + g_fg.status()
@@ -7264,7 +7489,12 @@ void DrawVramBar(uint64_t used_bytes, uint64_t budget_bytes, float pct, float wi
 void OnReshadeOverlay(effect_runtime*) {
   const uint64_t now_ms = GetTickCount64();
   const bool toast_visible = now_ms < g_toast_until_ms.load(std::memory_order_relaxed);
-  const bool show_hud = g_config.show_hud;
+  bool show_hud = g_config.show_hud;
+  if (show_hud && g_config.hud_auto_hide) {
+    const uint64_t cur_frame = g_frame.load(std::memory_order_relaxed);
+    const uint64_t last_scene = g_last_scene_frame.load(std::memory_order_relaxed);
+    if (last_scene == 0 || cur_frame > last_scene + 30) show_hud = false;
+  }
   if (!show_hud && !toast_visible) return;
 
   const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -7287,7 +7517,8 @@ void OnReshadeOverlay(effect_runtime*) {
       avg_ms = g_ft_tracker.avg_ms;
       low1_fps = g_ft_tracker.low1_fps;
       max_ms = std::clamp(g_ft_tracker.max_ms * 1.15f, 16.7f, 66.7f);
-      if (g_config.hud_graph) graph_n = g_ft_tracker.CopyOrdered(graph, erdlss::FrameTimeTracker::kHistory);
+      if (g_config.hud_graph && !g_config.hud_compact)
+        graph_n = g_ft_tracker.CopyOrdered(graph, erdlss::FrameTimeTracker::kHistory);
       vram_used = g_vram_usage_bytes;
       vram_budget = g_vram_budget_bytes;
       vram_pct = g_vram_pct;
@@ -7300,45 +7531,78 @@ void OnReshadeOverlay(effect_runtime*) {
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
     ImGui::SetNextWindowBgAlpha(std::clamp(g_config.hud_opacity, 0.15f, 0.95f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 7.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, g_config.hud_compact ? ImVec2(10.0f, 5.0f) : ImVec2(10.0f, 7.0f));
     if (ImGui::Begin("##EldenRingDLSS_HUD", nullptr, kOverlayFlags)) {
       const bool dlss_on = g_config.enabled.load();
       const bool rr_on = RrProcessingActive();
       const float scale = g_config.render_scale.load();
       const bool fg_active = g_fg.loaded() && g_fg.generating();
       const uint32_t fg_mult = fg_active ? std::max<uint32_t>(2, g_fg.presented_multiplier()) : 1u;
+      const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
+      const char* mode = !dlss_on ? "TAA" : rr_on ? "DLSS RR" : g_config.auto_drs ? "DRS" : (scale >= 0.99f ? "DLAA" : "DLSS");
 
-      if (fg_active) {
-        const float disp_fps = avg_fps * static_cast<float>(fg_mult);
-        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS", disp_fps);
+      if (g_config.hud_compact) {
+        if (fg_active)
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS (FG %ux)",
+                             avg_fps * static_cast<float>(fg_mult), fg_mult);
+        else
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.1f FPS", avg_fps);
         ImGui::SameLine();
-        ImGui::TextDisabled("(FG %ux | %.0f base  %.1f ms)", fg_mult, avg_fps, avg_ms);
-      } else {
-        ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.1f FPS", avg_fps);
+        ImGui::TextDisabled("| 1%%: %.0f", low1_fps);
+        if (pc_lat > 0.0f) {
+          ImGui::SameLine();
+          ImGui::TextDisabled("| Lat %.1fms", pc_lat);
+        }
+        if (vram_budget > 0) {
+          ImGui::SameLine();
+          ImGui::TextColored(VramBarColor(vram_pct), "| %.1f/%.1fG",
+                             static_cast<double>(vram_used) / (1024.0 * 1024.0 * 1024.0),
+                             static_cast<double>(vram_budget) / (1024.0 * 1024.0 * 1024.0));
+        }
         ImGui::SameLine();
-        ImGui::TextDisabled("%.1f ms", avg_ms);
-      }
-      ImGui::SameLine();
-      ImGui::TextDisabled("| 1%%: %.0f", low1_fps);
-
-      const uint32_t iw = g_input_width.load(), ih = g_input_height.load();
-      const uint32_t ow = g_render_width.load(), oh = g_render_height.load();
-      const char* mode = !dlss_on ? "TAA" : rr_on ? "DLSS RR" : (scale >= 0.99f ? "DLAA" : "DLSS");
-      if (dlss_on && iw != 0 && ow != 0 && (iw != ow || ih != oh)) {
-        ImGui::Text("%s %d%% (%ux%u -> %ux%u)%s", mode, static_cast<int>(std::lround(scale * 100.0f)), iw, ih, ow, oh,
-                    (g_config.reflex || fg_active) ? " | Reflex" : "");
-      } else if (ow != 0) {
-        ImGui::Text("%s (%ux%u)%s", mode, ow, oh, (g_config.reflex || fg_active) ? " | Reflex" : "");
+        if (dlss_on && scale < 0.99f)
+          ImGui::TextDisabled("| %s %d%%", mode, static_cast<int>(std::lround(scale * 100.0f)));
+        else
+          ImGui::TextDisabled("| %s", mode);
       } else {
-        ImGui::Text("%s%s", mode, (g_config.reflex || fg_active) ? " | Reflex" : "");
-      }
+        if (fg_active) {
+          const float disp_fps = avg_fps * static_cast<float>(fg_mult);
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS", disp_fps);
+          ImGui::SameLine();
+          ImGui::TextDisabled("(FG %ux | %.0f base  %.1f ms)", fg_mult, avg_fps, avg_ms);
+        } else {
+          ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.1f FPS", avg_fps);
+          ImGui::SameLine();
+          ImGui::TextDisabled("%.1f ms", avg_ms);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("| 1%%: %.0f", low1_fps);
+        if (pc_lat > 0.0f) {
+          ImGui::SameLine();
+          ImGui::TextDisabled("| %.1fms lat", pc_lat);
+        }
 
-      if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, 250.0f);
-      if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
-        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "VRAM Guard: Water SSR paused");
-      if (g_config.hud_graph && graph_n > 2)
-        ImGui::PlotLines("##ft_hud", graph, static_cast<int>(graph_n), 0, nullptr, 0.0f, max_ms,
-                         ImVec2(250.0f, 36.0f));
+        const uint32_t iw = g_input_width.load(), ih = g_input_height.load();
+        const uint32_t ow = g_render_width.load(), oh = g_render_height.load();
+        const char* reflex_tag = g_config.reflex == 2                  ? " | Reflex+B"
+                                 : (g_config.reflex == 1 || fg_active) ? " | Reflex"
+                                                                       : "";
+        if (dlss_on && iw != 0 && ow != 0 && (iw != ow || ih != oh)) {
+          ImGui::Text("%s %d%% (%ux%u -> %ux%u)%s", mode, static_cast<int>(std::lround(scale * 100.0f)), iw, ih, ow, oh,
+                      reflex_tag);
+        } else if (ow != 0) {
+          ImGui::Text("%s (%ux%u)%s", mode, ow, oh, reflex_tag);
+        } else {
+          ImGui::Text("%s%s", mode, reflex_tag);
+        }
+
+        if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, 250.0f);
+        if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
+          ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "VRAM Guard: Water SSR paused");
+        if (g_config.hud_graph && graph_n > 2)
+          ImGui::PlotLines("##ft_hud", graph, static_cast<int>(graph_n), 0, nullptr, 0.0f, max_ms,
+                           ImVec2(250.0f, 36.0f));
+      }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
@@ -7425,6 +7689,9 @@ void ApplyProfilePreset(const char* name, bool enabled, bool rr, float scale, in
                         bool exposure = true) {
   SetDlssEnabled(enabled);
   if (g_config.ray_reconstruction.load() != rr) SetRayReconstruction(rr);
+  g_config.auto_drs = false;
+  g_auto_drs.Reset();
+  g_manual_render_scale = scale;
   SetRenderScale(scale);
   if (g_config.preset != preset) {
     g_config.preset = preset;
@@ -7525,6 +7792,25 @@ void OnOverlay(effect_runtime*) {
   }
   ImGui::SetItemTooltip("Restore stock DLAA defaults (keeps your Frame Generation, Reflex, HUD, and hotkey settings).");
 
+  // --- Custom User Profiles (3 saved slots in EldenRingDLSS.ini) ---
+  ImGui::TextDisabled("My Profiles:");
+  for (int slot = 1; slot <= 3; ++slot) {
+    ImGui::SameLine();
+    const bool has_saved = g_profile_saved[slot - 1];
+    char load_lbl[24], save_lbl[24];
+    std::snprintf(load_lbl, sizeof(load_lbl), "Load P%d", slot);
+    std::snprintf(save_lbl, sizeof(save_lbl), "S##save_p%d", slot);
+    if (has_saved) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.44f, 0.56f, 1.0f));
+    if (ImGui::SmallButton(load_lbl)) LoadUserProfile(slot);
+    if (has_saved) ImGui::PopStyleColor();
+    ImGui::SetItemTooltip(has_saved ? "Load saved custom Profile %d from EldenRingDLSS.ini."
+                                    : "Profile %d is empty. Click S beside it to save your current settings.",
+                          slot);
+    ImGui::SameLine(0.0f, 2.0f);
+    if (ImGui::SmallButton(save_lbl)) SaveUserProfile(slot);
+    ImGui::SetItemTooltip("Save current DLSS, scale, Auto-DRS, RCAS, and motion vector settings into Profile %d.", slot);
+  }
+
   // --- Upscaling & Image ---
   if (ImGui::CollapsingHeader("Upscaling & Image", ImGuiTreeNodeFlags_DefaultOpen)) {
     bool enabled = g_config.enabled;
@@ -7592,7 +7878,12 @@ void OnOverlay(effect_runtime*) {
     if (!ImGui::IsAnyItemActive()) scale_percent = static_cast<int>(std::lround(g_config.render_scale * 100.0f));
     ImGui::SliderInt("Render scale", &scale_percent, static_cast<int>(kMinRenderScale * 100.0f), 100, "%d%%");
     if (ImGui::IsItemDeactivatedAfterEdit()) {
-      SetRenderScale(scale_percent / 100.0f);
+      if (g_config.auto_drs) {
+        g_config.auto_drs = false;
+        g_auto_drs.Reset();
+      }
+      g_manual_render_scale = std::clamp(scale_percent / 100.0f, kMinRenderScale, 1.0f);
+      SetRenderScale(g_manual_render_scale);
       SaveConfig();
     }
     ImGui::SetItemTooltip("The scene renders at this share of the screen size (per axis) and DLSS upscales it: 100%% "
@@ -7609,9 +7900,14 @@ void OnOverlay(effect_runtime*) {
     };
     for (int i = 0; i < 5; ++i) {
       if (i > 0) ImGui::SameLine();
-      const bool active = std::fabs(g_config.render_scale.load() - kScaleBtns[i].value) < 0.015f;
+      const bool active = !g_config.auto_drs && std::fabs(g_config.render_scale.load() - kScaleBtns[i].value) < 0.015f;
       if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.34f, 1.0f));
       if (ImGui::SmallButton(kScaleBtns[i].label)) {
+        if (g_config.auto_drs) {
+          g_config.auto_drs = false;
+          g_auto_drs.Reset();
+        }
+        g_manual_render_scale = kScaleBtns[i].value;
         SetRenderScale(kScaleBtns[i].value);
         scale_percent = static_cast<int>(std::lround(kScaleBtns[i].value * 100.0f));
         SaveConfig();
@@ -7622,6 +7918,42 @@ void OnOverlay(effect_runtime*) {
     if (g_render_scale_missing)
       ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
                          "  the engine's scale control was not found; rendering at full size");
+
+    // Auto-DRS (Dynamic Resolution Scaling by Target Base FPS).
+    if (ImGui::Checkbox("Auto-DRS (dynamic render scale by target FPS)", &g_config.auto_drs)) {
+      g_auto_drs.Reset();
+      if (g_config.auto_drs) {
+        g_manual_render_scale = g_config.render_scale.load();
+        SetRenderScale(std::clamp(g_manual_render_scale, g_config.auto_drs_min, g_config.auto_drs_max));
+        ShowToast("Auto-DRS: ON (Target " + std::to_string(g_config.auto_drs_target_fps) + " base FPS)");
+      } else {
+        SetRenderScale(g_manual_render_scale);
+        ShowToast("Auto-DRS: OFF");
+      }
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Automatically scales render resolution smoothly between Min and Max to hold your target "
+                          "base FPS without recreating the DLSS feature (zero stutter). With 2x Frame Gen on a 144 Hz "
+                          "monitor, try Target = 68-70 base FPS.");
+    if (g_config.auto_drs) {
+      ImGui::Indent();
+      if (ImGui::SliderInt("Target base FPS", &g_config.auto_drs_target_fps, 30, 180, "%d FPS")) SaveConfig();
+      int min_pct = static_cast<int>(std::lround(g_config.auto_drs_min * 100.0f));
+      int max_pct = static_cast<int>(std::lround(g_config.auto_drs_max * 100.0f));
+      if (ImGui::SliderInt("Min scale", &min_pct, 50, 90, "%d%%")) {
+        g_config.auto_drs_min = min_pct / 100.0f;
+        if (g_config.auto_drs_max < g_config.auto_drs_min) g_config.auto_drs_max = g_config.auto_drs_min;
+        SaveConfig();
+      }
+      if (ImGui::SliderInt("Max scale", &max_pct, std::max(55, min_pct), 95, "%d%%")) {
+        g_config.auto_drs_max = max_pct / 100.0f;
+        SaveConfig();
+      }
+      ImGui::TextDisabled("Active scale: %d%% (DLSS floor: %d%%)",
+                          static_cast<int>(std::lround(g_config.render_scale.load() * 100.0f)),
+                          static_cast<int>(std::lround(g_dlss_min_scale.load(std::memory_order_relaxed) * 100.0f)));
+      ImGui::Unindent();
+    }
 
     if (ImGui::Checkbox("Native-size water reflections", &g_config.water_reflections)) SaveConfig();
     ImGui::SetItemTooltip("Below a 100%% render scale the game traces the water's reflections at the render scale too. "
@@ -7642,8 +7974,22 @@ void OnOverlay(effect_runtime*) {
       }
     }
 
+    if (ImGui::Checkbox("RCAS sharpening (HDR-safe GPU)", &g_config.rcas_sharpen)) {
+      SaveConfig();
+      ShowToast(g_config.rcas_sharpen ? "RCAS Sharpening: ON" : "RCAS Sharpening: OFF");
+    }
+    ImGui::SetItemTooltip("FidelityFX Robust Contrast Adaptive Sharpening running in perceptual linear HDR directly on "
+                          "DLSS output (~0.08 ms, zero extra copies, no bright-edge halos). Recommended over the game's "
+                          "built-in sharpen filter.");
+    if (g_config.rcas_sharpen) {
+      ImGui::Indent();
+      if (ImGui::SliderFloat("RCAS strength", &g_config.rcas_strength, 0.0f, 1.0f, "%.2f")) SaveConfig();
+      ImGui::SetItemTooltip("0.35 - 0.55 is the sweet spot for 1440p/4K without over-sharpening foliage.");
+      ImGui::Unindent();
+    }
+
     if (ImGui::Checkbox("Game sharpening on top of DLSS", &g_config.game_sharpening)) SaveConfig();
-    ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output as is.");
+    ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output (or RCAS) without double-sharpening.");
     if (g_config.game_sharpening) {
       ImGui::Indent();
       if (ImGui::SliderFloat("Sharpening strength", &g_config.sharpen_strength, 0.0f, 0.5f, "%.2f")) SaveConfig();
@@ -7658,23 +8004,66 @@ void OnOverlay(effect_runtime*) {
     if (ImGui::Checkbox("Chromatic aberration (game default)", &g_config.chromatic_aberration)) SaveConfig();
     ImGui::SetItemTooltip("The game's lens effect: red and blue shift up to a pixel apart toward the left and right "
                           "edges, which softens the image there. Works with DLSS on or off.");
+
+    if (ImGui::SliderFloat("Base texture mip bias (restart)", &g_config.mip_bias, -2.0f, 0.0f, "%+.2f")) SaveConfig();
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Auto##mip")) {
+      g_config.mip_bias = -1.0f;
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Base LOD bias added to log2(render_scale) for material samplers at startup. NVIDIA recommends "
+                          "-1.00. Currently applied: %+.2f on %llu samplers (changes take effect after restart).",
+                          g_applied_mip_bias, static_cast<unsigned long long>(g_biased_samplers.load()));
   }
 
   // --- Frame Generation & Reflex ---
   if (ImGui::CollapsingHeader("Frame Generation & Reflex", ImGuiTreeNodeFlags_DefaultOpen)) {
     FrameGenerationOverlay();
-    if (ImGui::Checkbox("NVIDIA Reflex low latency (experimental)", &g_config.reflex)) {
-      if (g_fg.loaded())
-        g_fg.SetReflex(g_config.reflex);
-      else if (g_nvidia_ready)
-        g_reflex.SetEnabled(g_config.reflex);
+    const char* const reflex_modes[] = {"Off", "On", "On + Boost"};
+    int rmode = std::clamp(g_config.reflex, 0, 2);
+    if (ImGui::Combo("NVIDIA Reflex", &rmode, reflex_modes, 3)) {
+      g_config.reflex = rmode;
+      ApplyReflexSettings();
       SaveConfig();
+      ShowToast(std::string("Reflex: ") + reflex_modes[rmode]);
     }
-    ImGui::SetItemTooltip("Keeps the CPU from queuing frames ahead of the GPU, which lowers input latency when the GPU "
-                          "is the bottleneck. Added by the add-on at the present, not by the game. %s",
-                          g_fg.loaded()    ? "Runs through Streamline, and always while frame generation is on."
+    ImGui::SetItemTooltip("Lowers input latency when GPU-bound. On + Boost keeps GPU clocks up during CPU-limited "
+                          "scenes to reduce frame-time spikes.\nStatus: %s",
+                          g_fg.loaded()    ? "Runs through Streamline (always active while Frame Gen is on)."
                           : g_nvidia_ready ? g_reflex.status().c_str()
                                            : "Starting.");
+
+    int fps_cap = g_config.reflex_fps_cap;
+    const char* cap_fmt = fps_cap == 0 ? "Unlimited" : "%d base FPS";
+    if (ImGui::SliderInt("Reflex base FPS cap", &fps_cap, 0, 240, cap_fmt)) {
+      if (fps_cap > 0 && fps_cap < 30) fps_cap = 30;
+      g_config.reflex_fps_cap = fps_cap;
+      ApplyReflexSettings();
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Hardware low-latency frame limiter via NVIDIA Reflex (base rendered FPS before Frame Gen).\n"
+                          "For G-Sync/VRR + 2x FG on 144 Hz, capping base to 69 FPS (~138 displayed) avoids V-Sync "
+                          "latency spikes and gives ultra-flat frame pacing.");
+    struct CapBtn {
+      const char* label;
+      int cap;
+    };
+    constexpr CapBtn kCapBtns[] = {{"Off", 0}, {"60", 60}, {"69 (144Hz FG)", 69}, {"78 (165Hz FG)", 78}, {"116", 116}};
+    for (int i = 0; i < 5; ++i) {
+      if (i > 0) ImGui::SameLine();
+      const bool active = g_config.reflex_fps_cap == kCapBtns[i].cap;
+      if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.34f, 1.0f));
+      if (ImGui::SmallButton(kCapBtns[i].label)) {
+        g_config.reflex_fps_cap = kCapBtns[i].cap;
+        ApplyReflexSettings();
+        SaveConfig();
+        ShowToast(kCapBtns[i].cap == 0 ? "Reflex FPS Cap: Unlimited"
+                                       : "Reflex FPS Cap: " + std::to_string(kCapBtns[i].cap) + " base FPS");
+      }
+      if (active) ImGui::PopStyleColor();
+    }
+    const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
+    if (pc_lat > 0.0f) ImGui::TextDisabled("  Live PC render latency: %.1f ms", pc_lat);
   }
 
   // --- Motion Vectors & Blur ---
@@ -7732,7 +8121,13 @@ void OnOverlay(effect_runtime*) {
       ImGui::Indent();
       const char* const corners[] = {"Top-Left", "Top-Right", "Bottom-Left", "Bottom-Right"};
       if (ImGui::Combo("HUD corner", &g_config.hud_corner, corners, 4)) SaveConfig();
-      if (ImGui::Checkbox("Show frame-time graph", &g_config.hud_graph)) SaveConfig();
+      if (ImGui::Checkbox("Compact 1-line bar", &g_config.hud_compact)) SaveConfig();
+      ImGui::SetItemTooltip("Minimal single-line bar (FPS, 1%% low, latency, VRAM, mode) instead of the full card.");
+      if (ImGui::Checkbox("Auto-hide in menus / loading screens", &g_config.hud_auto_hide)) SaveConfig();
+      ImGui::SetItemTooltip("Automatically hides the HUD while the 3D scene is not rendering (title screen, loading).");
+      if (!g_config.hud_compact) {
+        if (ImGui::Checkbox("Show frame-time graph", &g_config.hud_graph)) SaveConfig();
+      }
       if (ImGui::SliderFloat("HUD opacity", &g_config.hud_opacity, 0.15f, 0.95f, "%.2f")) SaveConfig();
       ImGui::Unindent();
     }
@@ -7764,15 +8159,22 @@ void OnOverlay(effect_runtime*) {
   // --- Telemetry & Live GPU Profiler ---
   if (ImGui::CollapsingHeader("Telemetry & GPU Profiler")) {
     if (avg_fps > 0.0f) {
+      const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
       if (fg_active)
         ImGui::Text("FPS: %.0f displayed (FG %ux) | %.1f base (%.2f ms) | 1%% Low: %.1f",
                     avg_fps * static_cast<float>(fg_mult), fg_mult, avg_fps, avg_ms, low1_fps);
       else
         ImGui::Text("FPS: %.1f (%.2f ms) | 1%% Low: %.1f", avg_fps, avg_ms, low1_fps);
+      if (pc_lat > 0.0f)
+        ImGui::Text("PC Render Latency: %.1f ms   Color space: %s", pc_lat, ColorSpaceName(g_output_space.load()));
+      else
+        ImGui::Text("Color space: %s", ColorSpaceName(g_output_space.load()));
       if (graph_n > 2)
         ImGui::PlotLines("##ft_panel", graph, static_cast<int>(graph_n), 0, "Frame time (ms)", 0.0f, max_ms,
                          ImVec2(-1.0f, 52.0f));
     }
+    ImGui::TextDisabled("DLLs: DLSS %s | DLSS-D %s | DLSS-G %s", g_dll_versions.dlss.c_str(),
+                        g_dll_versions.dlssd.c_str(), g_dll_versions.fg.c_str());
     ImGui::Text("Texture mip bias: %+.2f on %llu samplers (set at startup)", g_applied_mip_bias,
                 static_cast<unsigned long long>(g_biased_samplers.load()));
     if (!g_nvidia_ready) {
@@ -7853,6 +8255,9 @@ void Initialize(HMODULE module) {
   GetModuleFileNameW(module, path, MAX_PATH);
   g_addon_dir = fs::path(path).parent_path();
   g_ini_path = g_addon_dir / L"EldenRingDLSS.ini";
+  g_dll_versions.dlss = QueryDllVersion(g_addon_dir / L"nvngx_dlss.dll");
+  g_dll_versions.dlssd = QueryDllVersion(g_addon_dir / L"nvngx_dlssd.dll");
+  g_dll_versions.fg = QueryDllVersion(g_addon_dir / L"sl.dlss_g.dll");
   LoadConfig();
   // The bias is baked into samplers as the game creates them, so it follows the DLSS settings at startup. Below full
   // size, textures need log2(render / output) more (NVIDIA's guidance).

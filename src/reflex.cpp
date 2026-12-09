@@ -39,23 +39,48 @@ bool Reflex::Init(ID3D12Device* device) {
   return true;
 }
 
-bool Reflex::SetEnabled(bool on) {
+bool Reflex::SetMode(int mode, uint32_t fps_limit) {
   std::lock_guard lock(mutex_);
   if (device_ == nullptr) return false;
+  mode = std::clamp(mode, 0, 2);
+  if (fps_limit != 0) fps_limit = std::clamp(fps_limit, 30u, 240u);
   NV_SET_SLEEP_MODE_PARAMS params = {};
   params.version = NV_SET_SLEEP_MODE_PARAMS_VER;
-  params.bLowLatencyMode = on;
-  params.bLowLatencyBoost = false;
-  params.minimumIntervalUs = 0;          // no frame rate limit
+  params.bLowLatencyMode = mode != 0;
+  params.bLowLatencyBoost = mode == 2;
+  params.minimumIntervalUs = fps_limit != 0 ? (1000000u / fps_limit) : 0u;
   params.bUseMarkersToOptimize = false;  // the markers are approximate: the game's own frame start is unknown
   const NvAPI_Status result = NvAPI_D3D_SetSleepMode(device_, &params);
   if (result != NVAPI_OK) {
     status_ = "SetSleepMode failed (" + std::to_string(static_cast<int>(result)) + ")";
     return false;
   }
-  enabled_ = on;
-  status_ = on ? "on" : "off";
+  mode_.store(mode, std::memory_order_relaxed);
+  fps_limit_.store(fps_limit, std::memory_order_relaxed);
+  status_ = mode == 2 ? "on + boost" : mode == 1 ? "on" : "off";
+  if (fps_limit != 0) status_ += " (cap " + std::to_string(fps_limit) + " FPS)";
   return true;
+}
+
+float Reflex::QueryPcLatencyMs() {
+  ID3D12Device* const dev = device_.load(std::memory_order_relaxed);
+  if (dev == nullptr || !active()) return 0.0f;
+  std::lock_guard lock(mutex_);
+  // Static buffer avoids repeated ~10 KB heap allocations on the 500 ms telemetry tick.
+  static NV_LATENCY_RESULT_PARAMS result = {};
+  std::memset(&result, 0, sizeof(result));
+  result.version = NV_LATENCY_RESULT_PARAMS_VER;
+  if (NvAPI_D3D_GetLatency(dev, &result) != NVAPI_OK) return 0.0f;
+  double vals[64];
+  size_t n = 0;
+  for (const auto& f : result.frameReport) {
+    if (f.frameID == 0 || f.simStartTime == 0 || f.gpuRenderEndTime <= f.simStartTime) continue;
+    const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
+    if (ms > 0.1 && ms < 500.0 && n < 64) vals[n++] = ms;
+  }
+  if (n == 0) return 0.0f;
+  std::nth_element(vals, vals + n / 2, vals + n);
+  return static_cast<float>(vals[n / 2]);
 }
 
 void Reflex::Marker(int type) {

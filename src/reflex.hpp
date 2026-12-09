@@ -24,9 +24,16 @@ class Reflex {
   bool ready() const { return device_ != nullptr; }
   const std::string& status() const { return status_; }
 
-  // Low-latency mode on or off (the driver keeps the setting for the device).
-  bool SetEnabled(bool on);
-  bool enabled() const { return enabled_.load(); }
+  // Low-latency mode (0 = off, 1 = on, 2 = on + boost) and optional Reflex frame rate cap in base FPS (0 = unlimited).
+  bool SetMode(int mode, uint32_t fps_limit);
+  bool SetEnabled(bool on) { return SetMode(on ? 1 : 0, fps_limit_.load(std::memory_order_relaxed)); }
+  bool enabled() const { return mode_.load(std::memory_order_relaxed) != 0; }
+  int mode() const { return mode_.load(std::memory_order_relaxed); }
+  uint32_t fps_limit() const { return fps_limit_.load(std::memory_order_relaxed); }
+
+  // Median end-to-end PC render latency (simStart -> gpuRenderEnd) in milliseconds from the driver's recent reports,
+  // or 0.0f when unavailable. Throttled internally so callers may invoke safely from a 500 ms telemetry tick.
+  float QueryPcLatencyMs();
 
   // Around the swap chain's Present, on the presenting thread: the present markers, then the sleep and the next
   // frame's simulation start.
@@ -48,14 +55,16 @@ class Reflex {
  private:
   bool active() const {
     return device_.load(std::memory_order_relaxed) != nullptr &&
-           (enabled_.load(std::memory_order_relaxed) || markers_.load(std::memory_order_relaxed));
+           (mode_.load(std::memory_order_relaxed) != 0 || fps_limit_.load(std::memory_order_relaxed) != 0 ||
+            markers_.load(std::memory_order_relaxed));
   }
   void Marker(int type);
 
   std::atomic<ID3D12Device*> device_{nullptr};  // set by Init, on another thread than the presents
   int64_t qpc_freq_ = 1;
   std::string status_ = "off";
-  std::atomic<bool> enabled_{false};
+  std::atomic<int> mode_{0};           // 0 off, 1 on, 2 on + boost
+  std::atomic<uint32_t> fps_limit_{0}; // 0 unlimited, else base FPS cap via minimumIntervalUs
   std::atomic<uint64_t> frame_{1};
   std::atomic<uint64_t> sleeps_{0};
   std::atomic<bool> markers_{false};
