@@ -2480,8 +2480,9 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
     auto* const native_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
     if (g_rcas.ready() || g_rcas.Init(native_dev, &g_shared_srv_ring)) {
       auto* const out_res = reinterpret_cast<ID3D12Resource*>(g_output.handle);
+      const float exp_val = (scene.exposure > 0.01f && scene.exposure < 1000.0f) ? scene.exposure : 1.0f;
       if (ID3D12Resource* const sharp = g_rcas.Run(native, out_res, width, height, out_res->GetDesc().Format,
-                                                   g_config.rcas_strength, true, g_frame.load())) {
+                                                   g_config.rcas_strength, exp_val, g_frame.load())) {
         copy_src = resource{reinterpret_cast<uint64_t>(sharp)};
       }
     }
@@ -2597,7 +2598,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
     if (g_rcas.ready() || g_rcas.Init(native_dev, &g_shared_srv_ring)) {
       auto* const out_res = reinterpret_cast<ID3D12Resource*>(g_output.handle);
       if (ID3D12Resource* const sharp = g_rcas.Run(native, out_res, width, height, out_res->GetDesc().Format,
-                                                   g_config.rcas_strength, false, g_frame.load())) {
+                                                   g_config.rcas_strength, 0.0f, g_frame.load())) {
         copy_src = resource{reinterpret_cast<uint64_t>(sharp)};
       }
     }
@@ -7529,6 +7530,7 @@ void OnReshadeOverlay(effect_runtime*) {
     const ImVec2 pos((corner & 1) ? display.x - pad : pad, (corner & 2) ? display.y - pad : pad);
     const ImVec2 pivot((corner & 1) ? 1.0f : 0.0f, (corner & 2) ? 1.0f : 0.0f);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
+    if (!g_config.hud_compact) ImGui::SetNextWindowSizeConstraints(ImVec2(290.0f, 0.0f), ImVec2(640.0f, 400.0f));
     ImGui::SetNextWindowBgAlpha(std::clamp(g_config.hud_opacity, 0.15f, 0.95f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, g_config.hud_compact ? ImVec2(10.0f, 5.0f) : ImVec2(10.0f, 7.0f));
@@ -7596,12 +7598,12 @@ void OnReshadeOverlay(effect_runtime*) {
           ImGui::Text("%s%s", mode, reflex_tag);
         }
 
-        if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, 250.0f);
+        if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, -1.0f);
         if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
           ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "VRAM Guard: Water SSR paused");
         if (g_config.hud_graph && graph_n > 2)
           ImGui::PlotLines("##ft_hud", graph, static_cast<int>(graph_n), 0, nullptr, 0.0f, max_ms,
-                           ImVec2(250.0f, 36.0f));
+                           ImVec2(-1.0f, 36.0f));
       }
     }
     ImGui::End();
@@ -7985,6 +7987,9 @@ void OnOverlay(effect_runtime*) {
       ImGui::Indent();
       if (ImGui::SliderFloat("RCAS strength", &g_config.rcas_strength, 0.0f, 1.0f, "%.2f")) SaveConfig();
       ImGui::SetItemTooltip("0.35 - 0.55 is the sweet spot for 1440p/4K without over-sharpening foliage.");
+      if (g_config.game_sharpening)
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                           "Tip: disable Game sharpening below to avoid double-sharpening halos.");
       ImGui::Unindent();
     }
 

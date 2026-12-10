@@ -161,7 +161,7 @@ bool Rcas::EnsureOutput(uint32_t width, uint32_t height, DXGI_FORMAT format, uin
 }
 
 ID3D12Resource* Rcas::Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, uint32_t width, uint32_t height,
-                          DXGI_FORMAT format, float sharpness, bool hdr, uint64_t frame) {
+                          DXGI_FORMAT format, float sharpness, float exposure, uint64_t frame) {
   if (pso_ == nullptr || cmd == nullptr || input == nullptr || width == 0 || height == 0) return nullptr;
   if (!EnsureOutput(width, height, format, frame)) return nullptr;
 
@@ -211,8 +211,8 @@ ID3D12Resource* Rcas::Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input,
     uint32_t width;
     uint32_t height;
     float sharpness;
-    uint32_t hdr_mode;
-  } c = {width, height, std::clamp(sharpness, 0.0f, 1.0f), hdr ? 1u : 0u};
+    float exposure;
+  } c = {width, height, std::clamp(sharpness, 0.0f, 1.0f), exposure > 0.0f ? exposure : 0.0f};
 
   Marker(cmd, L"ERDLSS RCAS");
   cmd->SetDescriptorHeaps(1, &heap);

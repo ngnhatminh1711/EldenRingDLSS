@@ -8,20 +8,30 @@ cbuffer Params : register(b0) {
   uint g_Width;
   uint g_Height;
   float g_Sharpness;  // [0, 1]
-  uint g_HdrMode;     // 1 = linear HDR (Reinhard perceptual domain), 0 = display-referred [0, 1]
+  float g_Exposure;   // > 0: linear HDR pre-exposed by 1/g_Exposure; <= 0: display-referred [0, 1]
 };
 
 Texture2D<float4> g_Input : register(t0);
 RWTexture2D<float4> g_Output : register(u0);
 
+// Maps linear HDR (scaled by the game's tonemapper exposure) into perceptual gamma (~2.0) [0, 1)
+// so RCAS operates in the perceptual domain AMD designed it for and never crushes dark foliage.
 float3 ToPerceptual(float3 c) {
   c = max(c, 0.0);
-  return g_HdrMode != 0 ? (c / (1.0 + c)) : saturate(c);
+  if (g_Exposure > 0.0) {
+    const float3 ex = c * g_Exposure;
+    return sqrt(ex / (1.0 + ex));
+  }
+  return saturate(c);
 }
 
 float3 FromPerceptual(float3 p) {
-  p = clamp(p, 0.0, 0.9999);
-  return g_HdrMode != 0 ? (p / (1.0 - p)) : p;
+  p = clamp(p, 0.0, 0.999);
+  if (g_Exposure > 0.0) {
+    const float3 t = p * p;
+    return (t / (1.0 - t)) / g_Exposure;
+  }
+  return p;
 }
 
 float FastLuma(float3 c) { return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b; }
@@ -62,7 +72,9 @@ void main(uint3 id : SV_DispatchThreadID) {
   nz = -0.5 * saturate(nz) + 1.0;
 
   const float w = clamp(lobe, -0.1875, 0.0) * saturate(g_Sharpness) * nz;
-  const float3 outP = (w * (b + d + f + h) + e) / (4.0 * w + 1.0);
+  float3 outP = (w * (b + d + f + h) + e) / (4.0 * w + 1.0);
+  // Prevent dark undershoot halos on backlit foliage/shadows while preserving bright detail crispness.
+  outP = max(outP, e * 0.78);
 
   g_Output[p] = float4(FromPerceptual(outP), srcE.a);
 }

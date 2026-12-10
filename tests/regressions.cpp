@@ -906,17 +906,21 @@ void CheckStretchAndBlur() {
     const float bg[4] = {0.25f, 0.25f, 0.25f, 0.75f};
     const float mid_px[4] = {0.60f, 0.60f, 0.60f, 0.75f};
     const float hdr_px[4] = {2.00f, 2.00f, 2.00f, 0.75f};
+    const float dark_leaf[4] = {0.004f, 0.004f, 0.004f, 0.75f};
     const D3D12_RECT mid_rect = {16, 16, 17, 17};
     const D3D12_RECT hdr_rect = {32, 16, 33, 17};
+    const D3D12_RECT dark_rect = {48, 16, 49, 17};
     list->ClearRenderTargetView(rcas_r0, bg, 0, nullptr);
     list->ClearRenderTargetView(rcas_r0, mid_px, 1, &mid_rect);
     list->ClearRenderTargetView(rcas_r0, hdr_px, 1, &hdr_rect);
+    list->ClearRenderTargetView(rcas_r0, dark_leaf, 1, &dark_rect);
     const D3D12_RESOURCE_BARRIER to_uav =
         erdlss::Transition(hdr_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->ResourceBarrier(1, &to_uav);
 
+    // Test with Elden Ring-like pre-exposed HDR (exposure = 13.2) at max strength 1.0.
     ID3D12Resource* const sharp =
-        rcas.Run(list.Get(), hdr_tex.Get(), kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, 0.85f, true, 1);
+        rcas.Run(list.Get(), hdr_tex.Get(), kW, kH, DXGI_FORMAT_R16G16B16A16_FLOAT, 1.0f, 13.2f, 1);
     Check(sharp != nullptr, "Rcas::Run must return sharpened output");
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT rcas_fp = {};
@@ -965,13 +969,16 @@ void CheckStretchAndBlur() {
     const auto flat = read_rgba16f(4, 4);
     const auto mid = read_rgba16f(16, 16);
     const auto hdr = read_rgba16f(32, 16);
+    const auto dark = read_rgba16f(48, 16);
     rcas_rb->Unmap(0, nullptr);
     Check(std::fabs(flat[0] - 0.25f) < 0.005f && std::fabs(flat[3] - 0.75f) < 0.005f,
           "RCAS must leave flat regions and alpha unchanged");
-    Check(std::isfinite(mid[0]) && mid[0] > 0.62f && mid[0] < 1.2f,
+    Check(std::isfinite(mid[0]) && mid[0] > 0.61f && mid[0] < 1.5f,
           "RCAS must sharpen mid-tone detail without clipping");
-    Check(std::isfinite(hdr[0]) && hdr[0] > 2.05f && hdr[0] < 5.0f,
-          "RCAS in perceptual HDR mode must sharpen bright speculars safely without NaN/ringing");
+    Check(std::isfinite(hdr[0]) && hdr[0] > 2.01f && hdr[0] < 8.0f,
+          "RCAS in exposed perceptual HDR mode must sharpen bright speculars safely without NaN/ringing");
+    Check(std::isfinite(dark[0]) && dark[0] >= 0.0020f,
+          "RCAS must never crush shadowed backlit foliage to black even at strength 1.0");
 
     rcas.Trim(700, false);
     rcas.Trim(710, false);

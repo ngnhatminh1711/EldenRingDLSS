@@ -22,9 +22,10 @@ class Rcas {
   const std::string& status() const { return status_; }
 
   // Runs RCAS from `input` (entered and left in UNORDERED_ACCESS state) into the internal output texture (returned in
-  // UNORDERED_ACCESS state). Returns nullptr on failure so the caller can seamlessly fall back to `input`.
+  // UNORDERED_ACCESS state). `exposure > 0` runs in exposed perceptual gamma HDR; `<= 0` runs in SDR [0, 1].
+  // Returns nullptr on failure so the caller can seamlessly fall back to `input`.
   ID3D12Resource* Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, uint32_t width, uint32_t height,
-                      DXGI_FORMAT format, float sharpness, bool hdr, uint64_t frame);
+                      DXGI_FORMAT format, float sharpness, float exposure, uint64_t frame);
 
   // Reclaims the internal output texture when RCAS has been unused for >10 s, and frees retired resize buffers.
   void Trim(uint64_t frame, bool keep);
