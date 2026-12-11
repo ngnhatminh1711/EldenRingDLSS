@@ -980,6 +980,58 @@ void CheckStretchAndBlur() {
     Check(std::isfinite(dark[0]) && dark[0] >= 0.0020f,
           "RCAS must never crush shadowed backlit foliage to black even at strength 1.0");
 
+    // Also verify RCAS directly on DXGI_FORMAT_R11G11B10_FLOAT (Elden Ring's actual TAA target format).
+    auto r11_tex = make_tex(DXGI_FORMAT_R11G11B10_FLOAT,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET);
+    device->CreateRenderTargetView(r11_tex.Get(), nullptr, rcas_r0);
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset list for R11 RCAS");
+    const float dark_rock[4] = {0.003f, 0.004f, 0.006f, 1.0f};
+    list->ClearRenderTargetView(rcas_r0, dark_rock, 0, nullptr);
+    const D3D12_RESOURCE_BARRIER r11_uav =
+        erdlss::Transition(r11_tex.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->ResourceBarrier(1, &r11_uav);
+    ID3D12Resource* const r11_sharp =
+        rcas.Run(list.Get(), r11_tex.Get(), kW, kH, DXGI_FORMAT_R11G11B10_FLOAT, 0.45f, 24.1f, 2);
+    Check(r11_sharp != nullptr, "Rcas::Run must succeed on DXGI_FORMAT_R11G11B10_FLOAT");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT r11_fp = {};
+    UINT64 r11_bytes = 0;
+    const D3D12_RESOURCE_DESC r11_desc = r11_sharp->GetDesc();
+    device->GetCopyableFootprints(&r11_desc, 0, 1, 0, &r11_fp, nullptr, nullptr, &r11_bytes);
+    Microsoft::WRL::ComPtr<ID3D12Resource> r11_rb;
+    rbd.Width = r11_bytes;
+    Check(SUCCEEDED(device->CreateCommittedResource(&rbhp, D3D12_HEAP_FLAG_NONE, &rbd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    nullptr, IID_PPV_ARGS(&r11_rb))),
+          "r11 readback buffer");
+    const D3D12_RESOURCE_BARRIER r11_src =
+        erdlss::Transition(r11_sharp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &r11_src);
+    D3D12_TEXTURE_COPY_LOCATION r11_sl = {r11_sharp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+    D3D12_TEXTURE_COPY_LOCATION r11_dl = {r11_rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {r11_fp}};
+    list->CopyTextureRegion(&r11_dl, 0, 0, 0, &r11_sl, nullptr);
+    Check(SUCCEEDED(list->Close()), "close R11 RCAS list");
+    ID3D12CommandList* cl3 = list.Get();
+    queue->ExecuteCommandLists(1, &cl3);
+    HANDLE ev3 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(ev3 != nullptr && SUCCEEDED(queue->Signal(fence.Get(), 3)) && SUCCEEDED(fence->SetEventOnCompletion(3, ev3)) &&
+              WaitForSingleObject(ev3, 10000) == WAIT_OBJECT_0,
+          "wait R11 RCAS");
+    CloseHandle(ev3);
+    void* p3 = nullptr;
+    const D3D12_RANGE range3 = {0, static_cast<SIZE_T>(r11_bytes)};
+    Check(SUCCEEDED(r11_rb->Map(0, &range3, &p3)) && p3 != nullptr, "map R11 RCAS readback");
+    const uint32_t packed =
+        reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(p3) + 16 * r11_fp.Footprint.RowPitch)[16];
+    r11_rb->Unmap(0, nullptr);
+    auto unpack11 = [](uint32_t bits) -> float {
+      const uint32_t e = (bits >> 6) & 0x1Fu, m = bits & 0x3Fu;
+      return e == 0 ? std::ldexp(static_cast<float>(m), -20) : std::ldexp(static_cast<float>(64 + m), int(e) - 21);
+    };
+    const float r_out = unpack11(packed & 0x7FFu);
+    const float g_out = unpack11((packed >> 11) & 0x7FFu);
+    Check(std::fabs(r_out - 0.003f) < 0.0005f && std::fabs(g_out - 0.004f) < 0.0005f,
+          "RCAS on R11G11B10_FLOAT must preserve dark rock values exactly on flat regions");
+
     rcas.Trim(700, false);
     rcas.Trim(710, false);
     rcas.Shutdown();
@@ -1084,6 +1136,63 @@ void CheckTelemetryAndVramGuard() {
   // Inactive (loading/menu) must leave scale untouched.
   Check(std::fabs(drs.Update(false, 20.0f, 70.0f, s, 0.58f, 0.80f, 5000) - s) < 0.001f,
         "Auto-DRS must not adjust scale while inactive");
+
+  // CPU-bound Auto-DRS guard: at 50 FPS (20 ms frame) with only 10 ms GPU busy (50% GPU), do not drop scale.
+  const float s_cpu = drs.Update(true, 50.0f, 70.0f, s, 0.58f, 0.80f, 6000, 10.0f);
+  Check(std::fabs(s_cpu - s) < 0.001f && drs.cpu_limited_skip,
+        "Auto-DRS must hold render scale when clearly CPU-bound");
+  // GPU-bound Auto-DRS: at 50 FPS (20 ms frame) with 18.5 ms GPU busy (92.5% GPU), drop scale.
+  const float s_gpu = drs.Update(true, 50.0f, 70.0f, s, 0.58f, 0.80f, 7000, 18.5f);
+  Check(s_gpu < s - 0.02f && !drs.cpu_limited_skip,
+        "Auto-DRS must drop render scale when GPU-bound below target");
+
+  // 0.1% low, stutter spike detection, and Reset().
+  erdlss::FrameTimeTracker st;
+  for (int i = 0; i < 30; ++i) st.Push(10.0f);
+  st.Recompute();
+  Check(st.stutter_count == 0, "steady 10ms frames must have 0 stutters");
+  st.Push(42.0f);   // > max(33.3, 2*avg) and < 500ms -> counts as stutter
+  st.Push(800.0f);  // loading stall >= 500ms -> ignored as gameplay stutter
+  st.Recompute();
+  Check(st.stutter_count == 1, "single gameplay spike counted while loading stall ignored");
+  Check(st.low01_fps > 0.0f && st.low01_fps <= st.low1_fps + 0.01f, "0.1% low must not exceed 1% low");
+  st.Reset();
+  Check(st.count == 0 && st.stutter_count == 0 && st.avg_fps == 0.0f, "Reset must clear telemetry");
+
+  // Scale normalization (avoids NGX 0xBAD00010 dead-zone (0.95, 1.0)).
+  Check(std::fabs(erdlss::NormalizeRenderScale(0.99f) - 1.00f) < 0.001f, "0.99 snaps to 1.00 DLAA");
+  Check(std::fabs(erdlss::NormalizeRenderScale(0.96f) - 1.00f) < 0.001f, "0.96 snaps to 1.00 DLAA");
+  Check(std::fabs(erdlss::NormalizeRenderScale(0.955f) - 0.95f) < 0.001f, "0.955 clamps to 0.95 max upscale");
+  Check(std::fabs(erdlss::NormalizeRenderScale(0.71f) - 0.71f) < 0.001f, "0.71 passes through unchanged");
+
+  // VRR / G-Sync base FPS cap and bottleneck classifier.
+  Check(erdlss::ComputeVrrBaseFpsCap(144, 2) == 69, "144Hz @ 2x FG -> 69 base FPS");
+  Check(erdlss::ComputeVrrBaseFpsCap(165, 2) == 79, "165Hz @ 2x FG -> 79 base FPS");
+  Check(erdlss::ComputeVrrBaseFpsCap(240, 2) == 113, "240Hz @ 2x FG -> 113 base FPS");
+  Check(erdlss::ComputeVrrBaseFpsCap(144, 1) == 139, "144Hz @ 1x -> 139 FPS");
+  Check(erdlss::ClassifyBottleneck(16.0f, 15.0f) == 1, "93% GPU busy -> GPU-bound");
+  Check(erdlss::ClassifyBottleneck(16.0f, 10.0f) == 2, "62% GPU busy -> CPU-bound");
+  Check(erdlss::ClassifyBottleneck(16.0f, 12.8f) == 3, "80% GPU busy -> Balanced");
+
+  // Zero-dependency PNG encoder verification (RGB10A2 -> PNG header/chunks).
+  uint32_t pix10[4] = {
+      1023u,                   // red
+      1023u << 10,             // green
+      1023u << 20,             // blue
+      1023u | (1023u << 10) | (1023u << 20),  // white
+  };
+  const fs::path png_tmp = fs::temp_directory_path() / L"erdlss_test_shot.png";
+  Check(erdlss::WriteBackBufferPng(png_tmp, 2, 2, 24u, reinterpret_cast<const uint8_t*>(pix10), sizeof(pix10)),
+        "WriteBackBufferPng must encode R10G10B10A2_UNORM cleanly");
+  std::ifstream pf(png_tmp, std::ios::binary);
+  std::vector<uint8_t> pbytes((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+  pf.close();
+  std::error_code rm_ec;
+  fs::remove(png_tmp, rm_ec);
+  Check(pbytes.size() > 50 && pbytes[0] == 137 && pbytes[1] == 'P' && pbytes[2] == 'N' && pbytes[3] == 'G',
+        "PNG file must start with valid PNG signature");
+  Check(pbytes[12] == 'I' && pbytes[13] == 'H' && pbytes[14] == 'D' && pbytes[15] == 'R',
+        "PNG file must contain IHDR chunk");
 }
 }  // namespace
 

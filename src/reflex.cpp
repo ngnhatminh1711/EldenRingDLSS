@@ -64,7 +64,10 @@ bool Reflex::SetMode(int mode, uint32_t fps_limit) {
 
 float Reflex::QueryPcLatencyMs() {
   ID3D12Device* const dev = device_.load(std::memory_order_relaxed);
-  if (dev == nullptr || !active()) return 0.0f;
+  if (dev == nullptr || !active()) {
+    gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
+    return 0.0f;
+  }
   std::lock_guard lock(mutex_);
   // Static buffer avoids repeated ~10 KB heap allocations on the 500 ms telemetry tick.
   static NV_LATENCY_RESULT_PARAMS result = {};
@@ -72,11 +75,23 @@ float Reflex::QueryPcLatencyMs() {
   result.version = NV_LATENCY_RESULT_PARAMS_VER;
   if (NvAPI_D3D_GetLatency(dev, &result) != NVAPI_OK) return 0.0f;
   double vals[64];
+  double gpu_vals[64];
   size_t n = 0;
+  size_t gn = 0;
   for (const auto& f : result.frameReport) {
-    if (f.frameID == 0 || f.simStartTime == 0 || f.gpuRenderEndTime <= f.simStartTime) continue;
-    const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
-    if (ms > 0.1 && ms < 500.0 && n < 64) vals[n++] = ms;
+    if (f.frameID == 0) continue;
+    if (f.simStartTime != 0 && f.gpuRenderEndTime > f.simStartTime) {
+      const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
+      if (ms > 0.1 && ms < 500.0 && n < 64) vals[n++] = ms;
+    }
+    if (f.gpuRenderStartTime != 0 && f.gpuRenderEndTime > f.gpuRenderStartTime) {
+      const double gms = static_cast<double>(f.gpuRenderEndTime - f.gpuRenderStartTime) / 1000.0;
+      if (gms > 0.1 && gms < 500.0 && gn < 64) gpu_vals[gn++] = gms;
+    }
+  }
+  if (gn > 0) {
+    std::nth_element(gpu_vals, gpu_vals + gn / 2, gpu_vals + gn);
+    gpu_busy_ms_.store(static_cast<float>(gpu_vals[gn / 2]), std::memory_order_relaxed);
   }
   if (n == 0) return 0.0f;
   std::nth_element(vals, vals + n / 2, vals + n);

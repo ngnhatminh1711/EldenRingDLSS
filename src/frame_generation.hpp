@@ -75,8 +75,9 @@ class FrameGeneration {
   void SetReflex(int mode) { reflex_.store(mode < 0 ? 0 : (mode > 2 ? 2 : mode), std::memory_order_relaxed); }
   // Optional Reflex base-FPS limiter (0 = unlimited, 30..240 = base rendered FPS cap via frameLimitUs).
   void SetFpsLimit(uint32_t fps) { fps_limit_.store(fps, std::memory_order_relaxed); }
-  // Live median PC render latency (ms) reported by Streamline's Reflex state (0.0f if unavailable).
+  // Live median PC render latency and GPU busy time (ms) reported by Streamline's Reflex state (0.0f if unavailable).
   float pc_latency_ms() const { return pc_latency_ms_.load(std::memory_order_relaxed); }
+  float gpu_busy_ms() const { return gpu_busy_ms_.load(std::memory_order_relaxed); }
 
   // At the TAA: the frame's camera and its depth and motion vectors.
   void TagScene(const FgSceneInputs& in);
@@ -116,6 +117,7 @@ class FrameGeneration {
   std::atomic<int> reflex_{0};          // 0 off, 1 on, 2 on + boost
   std::atomic<uint32_t> fps_limit_{0};  // 0 unlimited, else base FPS cap
   std::atomic<float> pc_latency_ms_{0.0f};
+  std::atomic<float> gpu_busy_ms_{0.0f};
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged
   std::atomic<uint32_t> ui_frame_{0};       // the frame whose UI images were tagged

@@ -671,6 +671,7 @@ void FrameGeneration::Shutdown() {
   generating_.store(false, std::memory_order_relaxed);
   presented_multiplier_.store(1, std::memory_order_relaxed);
   pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
+  gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
   applied_limit_us_ = ~0u;
   g_sl.reflex_state = nullptr;
   status_ = "shut down";
@@ -1128,15 +1129,30 @@ void FrameGeneration::AfterPresent() {
         rstate = sl::ReflexState{};
         if (g_sl.reflex_state(rstate) == sl::Result::eOk && rstate.latencyReportAvailable) {
           double vals[sl::kReflexFrameReportCount];
+          double gpu_vals[sl::kReflexFrameReportCount];
           size_t n = 0;
+          size_t gn = 0;
           for (const auto& f : rstate.frameReport) {
-            if (f.frameID == 0 || f.simStartTime == 0 || f.gpuRenderEndTime <= f.simStartTime) continue;
-            const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
-            if (ms > 0.1 && ms < 500.0 && n < sl::kReflexFrameReportCount) vals[n++] = ms;
+            if (f.frameID == 0) continue;
+            if (f.simStartTime != 0 && f.gpuRenderEndTime > f.simStartTime) {
+              const double ms = static_cast<double>(f.gpuRenderEndTime - f.simStartTime) / 1000.0;
+              if (ms > 0.1 && ms < 500.0 && n < sl::kReflexFrameReportCount) vals[n++] = ms;
+            }
+            if (f.gpuRenderStartTime != 0 && f.gpuRenderEndTime > f.gpuRenderStartTime) {
+              const double gms = static_cast<double>(f.gpuRenderEndTime - f.gpuRenderStartTime) / 1000.0;
+              if (gms > 0.1 && gms < 500.0 && gn < sl::kReflexFrameReportCount) gpu_vals[gn++] = gms;
+            } else if (f.gpuActiveRenderTimeUs > 100 && f.gpuActiveRenderTimeUs < 500000 &&
+                       gn < sl::kReflexFrameReportCount) {
+              gpu_vals[gn++] = static_cast<double>(f.gpuActiveRenderTimeUs) / 1000.0;
+            }
           }
           if (n > 0) {
             std::nth_element(vals, vals + n / 2, vals + n);
             pc_latency_ms_.store(static_cast<float>(vals[n / 2]), std::memory_order_relaxed);
+          }
+          if (gn > 0) {
+            std::nth_element(gpu_vals, gpu_vals + gn / 2, gpu_vals + gn);
+            gpu_busy_ms_.store(static_cast<float>(gpu_vals[gn / 2]), std::memory_order_relaxed);
           }
         }
       }
@@ -1170,6 +1186,7 @@ void FrameGeneration::AfterPresent() {
     }
   } else {
     pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
+  gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
   }
   if (has_retired_.load(std::memory_order_relaxed)) {
     std::lock_guard lock(ui_mutex_);
