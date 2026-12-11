@@ -8367,28 +8367,42 @@ void FrameGenerationOverlay() {
     else
       ImGui::TextDisabled("  %s", g_fg.status().c_str());
     ImGui::Indent();
-    if (ImGui::Checkbox("Fullscreen menu detection (Streamline)", &g_config.fg_menu_detection)) {
+    if (ImGui::Checkbox("Keep menus & map crisp (auto-pause FG)", &g_config.fg_menu_detection)) {
       ApplyFgOptions();
       SaveConfig();
     }
-    ImGui::SetItemTooltip("Uses NVIDIA Streamline's official eEnableFullscreenMenuDetection flag to suppress frame "
-                          "interpolation artifacts on static menus, map, and inventory screens.");
-    if (ImGui::SliderFloat("FG depth separation", &g_config.fg_depth_separation, 5.0f, 120.0f, "%.0f")) {
-      ApplyFgOptions();
-      SaveConfig();
-    }
-    ImGui::SetItemTooltip("Streamline minRelativeLinearDepthObjectSeparation (default 40). Lower values tighten "
-                          "disocclusion separation around character/weapon edges; raise if distant foliage ghosts.");
+    ImGui::SetItemTooltip("Automatically detects fullscreen menus, map, and inventory screens so Frame Generation "
+                          "won't distort UI text or icons. Recommended ON.");
     if (g_config.frame_generation == -1) {
       int dyn_target = static_cast<int>(std::lround(g_config.fg_dynamic_target_fps));
-      const char* dyn_fmt = dyn_target == 0 ? "Display refresh rate" : "%d FPS";
-      if (ImGui::SliderInt("Dynamic MFG target FPS", &dyn_target, 0, 360, dyn_fmt)) {
+      const char* dyn_fmt = dyn_target == 0 ? "Monitor Refresh Rate" : "%d FPS";
+      if (ImGui::SliderInt("Dynamic FG Target FPS", &dyn_target, 0, 360, dyn_fmt)) {
         if (dyn_target > 0 && dyn_target < 60) dyn_target = 60;
         g_config.fg_dynamic_target_fps = static_cast<float>(dyn_target);
         ApplyFgOptions();
         SaveConfig();
       }
-      ImGui::SetItemTooltip("Target displayed frame rate for RTX 50 Dynamic Multi-Frame Generation (0 = monitor Hz).");
+      ImGui::SetItemTooltip("Target displayed FPS for Dynamic Multi-Frame Generation (RTX 50 series). Leave at 0 to "
+                            "match your monitor's refresh rate automatically.");
+    }
+    if (ImGui::TreeNode("Advanced FG Tuning")) {
+      const int sep_int = static_cast<int>(std::lround(g_config.fg_depth_separation));
+      const char* sep_fmt = sep_int == 40 ? "40 (Default)" : "%.0f";
+      if (ImGui::SliderFloat("Edge Artifact Control", &g_config.fg_depth_separation, 5.0f, 120.0f, sep_fmt)) {
+        ApplyFgOptions();
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Controls how strictly Frame Generation separates foreground objects (character, weapons) "
+                            "from the background.\nLeave at 40 (Default) unless you notice artifacts:\n"
+                            "- Lower (15-30): reduces warping around your character or weapon edges.\n"
+                            "- Higher (50-80): reduces ghosting on distant trees or foliage.");
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Reset##fg_sep")) {
+        g_config.fg_depth_separation = 40.0f;
+        ApplyFgOptions();
+        SaveConfig();
+      }
+      ImGui::TreePop();
     }
     ImGui::Unindent();
   } else if (g_config.frame_generation != 0) {
@@ -8665,65 +8679,120 @@ void OnOverlay(effect_runtime*) {
                           "and AO rays, one of each per pixel at the render size (RtShadowRayGen in EldenRingDLSS.ini, "
                           "0 keeps the game's).");
     if (g_config.ray_reconstruction) {
-      const char* state = "  running";
+      const char* state = "Running";
       if (!g_config.enabled)
-        state = "  needs DLSS on";
+        state = "Needs DLSS enabled";
       else if (!g_nvidia_ready)
-        state = "  starting";
+        state = "Starting...";
       else if (!g_dlss.rr_available())
-        state = "  not available: nvngx_dlssd.dll is missing or the driver is too old";
+        state = "Unavailable: nvngx_dlssd.dll is missing or GPU driver is too old";
       else if (g_rr_guides_failed)
-        state = "  unavailable: its guide buffers could not be created (see ReShade.log)";
+        state = "Unavailable: guide buffers could not be created (see ReShade.log)";
       else if (!RayTracingActive())
-        state = "  waiting for the game's ray tracing (Ray Tracing Quality in the graphics settings)";
+        state = "Standby: turn on Ray Tracing Quality in Elden Ring's graphics settings to activate";
       else if (!rr_running)
-        state = "  starting";
+        state = "Starting...";
       else if (OurAoActive())
-        state = "  running, with the add-on's rays";
-      ImGui::TextDisabled("%s", state);
+        state = "Active (using optimized sun shadow & AO rays)";
       ImGui::Indent();
-      static const char* const kRrPresetNames[] = {"Default (F)", "D (older transformer)", "E (transformer)", "F (latest)"};
-      static const int kRrPresetVals[] = {0, 4, 5, 6};
-      int rrp_idx = 0;
-      const int cur_rrp = g_rr_preset.load();
-      for (int i = 0; i < 4; ++i)
-        if (kRrPresetVals[i] == cur_rrp) rrp_idx = i;
-      if (ImGui::Combo("RR Preset", &rrp_idx, kRrPresetNames, 4)) {
-        g_rr_preset = kRrPresetVals[rrp_idx];
-        g_recreate = true;
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.65f, 0.70f, 1.0f));
+      ImGui::TextWrapped("%s", state);
+      ImGui::PopStyleColor();
+
+      // Friendly 1-click foliage performance preset wrapping the 3 BLAS refit parameters.
+      const uint32_t cur_refit = g_rt_refit_every.load();
+      const float cur_near = g_rt_near.load();
+      const float cur_far = g_rt_far.load();
+      int foliage_idx = 3;  // Custom
+      if (cur_refit == 2 && std::fabs(cur_near - 20.0f) < 0.5f && std::fabs(cur_far - 50.0f) < 0.5f)
+        foliage_idx = 0;
+      else if (cur_refit == 1 && std::fabs(cur_near - 35.0f) < 0.5f && std::fabs(cur_far - 80.0f) < 0.5f)
+        foliage_idx = 1;
+      else if (cur_refit == 4 && std::fabs(cur_near - 15.0f) < 0.5f && std::fabs(cur_far - 35.0f) < 0.5f)
+        foliage_idx = 2;
+      static const char* const kFoliageModes[] = {"Balanced (Recommended)", "Max Quality", "Performance", "Custom"};
+      if (ImGui::Combo("RT Foliage Speed", &foliage_idx, kFoliageModes, foliage_idx == 3 ? 4 : 3)) {
+        if (foliage_idx == 0) {
+          g_rt_refit_every = 2;
+          g_rt_near = 20.0f;
+          g_rt_far = 50.0f;
+        } else if (foliage_idx == 1) {
+          g_rt_refit_every = 1;
+          g_rt_near = 35.0f;
+          g_rt_far = 80.0f;
+        } else if (foliage_idx == 2) {
+          g_rt_refit_every = 4;
+          g_rt_near = 15.0f;
+          g_rt_far = 35.0f;
+        }
         SaveConfig();
       }
-      static const char* const kRayGenNames[] = {
-          "0: Game's own rays", "1: Ported shadow ray", "2: +Render-size AO (PCG)", "3: +Render-size AO (Blue noise)",
-          "4: +Temporal Blue Noise (Default)"};
-      int rg = std::clamp(g_rt_shadow_raygen.load(), 0, 4);
-      if (ImGui::Combo("RT Shadow/AO Rays", &rg, kRayGenNames, 5)) {
-        g_rt_shadow_raygen = rg;
+      ImGui::SetItemTooltip("Controls how often wind-swaying tree shadows update for Ray Tracing.\n"
+                            "- Balanced (Recommended): best mix of smooth shadows and FPS.\n"
+                            "- Max Quality: updates nearby foliage every frame (heavier on GPU).\n"
+                            "- Performance: boosts FPS in dense forests.");
+
+      int grass_stab_pct = std::clamp(static_cast<int>(std::lround(-g_config.rr_veg_responsivity * 100.0f)), 0, 100);
+      const char* grass_fmt = grass_stab_pct == 0 ? "Off (Default)" : "%d%%";
+      if (ImGui::SliderInt("Grass Anti-Shimmer", &grass_stab_pct, 0, 100, grass_fmt)) {
+        g_config.rr_veg_responsivity = -static_cast<float>(grass_stab_pct) / 100.0f;
         SaveConfig();
       }
-      ImGui::SetItemTooltip("Replaces the game's noisy 2-ray shadow + half-res AO with 1 shadow + 1 render-size AO ray "
-                            "with temporal blue noise under Ray Reconstruction (saves ~1.6 ms at 4K).");
-      int refit_n = static_cast<int>(g_rt_refit_every.load());
-      if (ImGui::SliderInt("RT BLAS refit interval", &refit_n, 1, 8, "Every %d frames")) {
-        g_rt_refit_every = static_cast<uint32_t>(refit_n);
-        SaveConfig();
+      ImGui::SetItemTooltip("Reduces shimmering or sparkling on swaying grass when Ray Reconstruction is active. "
+                            "Leave Off unless you notice grass flicker, then try 30%% - 50%%.");
+
+      if (ImGui::TreeNode("Advanced RT & Denoiser Tuning")) {
+        static const char* const kRrPresetNames[] = {"Auto (Latest - F)", "F (Latest)", "E (Balanced)", "D (Legacy)"};
+        static const int kRrPresetVals[] = {0, 6, 5, 4};
+        int rrp_idx = 0;
+        const int cur_rrp = g_rr_preset.load();
+        for (int i = 0; i < 4; ++i)
+          if (kRrPresetVals[i] == cur_rrp) rrp_idx = i;
+        if (ImGui::Combo("AI Denoiser Model", &rrp_idx, kRrPresetNames, 4)) {
+          g_rr_preset = kRrPresetVals[rrp_idx];
+          g_recreate = true;
+          SaveConfig();
+        }
+        ImGui::SetItemTooltip("DLSS Ray Reconstruction AI model. Auto (F) gives the cleanest shadows and reflections.");
+
+        static const char* const kRayGenNames[] = {
+            "Optimized Rays (Recommended)", "Game Default Rays", "Optimized Shadow Only", "Optimized + AO (Fast)",
+            "Optimized + AO (Blue Noise)"};
+        static const int kRayGenVals[] = {4, 0, 1, 2, 3};
+        int rg_idx = 0;
+        const int cur_rg = std::clamp(g_rt_shadow_raygen.load(), 0, 4);
+        for (int i = 0; i < 5; ++i)
+          if (kRayGenVals[i] == cur_rg) rg_idx = i;
+        if (ImGui::Combo("Ray Tracing Mode", &rg_idx, kRayGenNames, 5)) {
+          g_rt_shadow_raygen = kRayGenVals[rg_idx];
+          SaveConfig();
+        }
+        ImGui::SetItemTooltip("Optimized Rays replaces Elden Ring's noisy 2-ray shadow + half-res AO with cleaner "
+                              "full-res temporal rays (sharper shadows and faster GPU time under Ray Reconstruction).");
+
+        int refit_n = static_cast<int>(g_rt_refit_every.load());
+        if (ImGui::SliderInt("Tree Shadow Update", &refit_n, 1, 8, "Every %d frames")) {
+          g_rt_refit_every = static_cast<uint32_t>(refit_n);
+          SaveConfig();
+        }
+        ImGui::SetItemTooltip("How often nearby moving foliage updates its ray-traced shadows (1 = every frame, "
+                              "2 = balanced, 4+ = faster).");
+
+        float rt_near = g_rt_near.load();
+        float rt_far = g_rt_far.load();
+        if (ImGui::SliderFloat("Full-Speed Radius", &rt_near, 0.0f, 60.0f, "%.0f m")) {
+          g_rt_near = rt_near;
+          if (g_rt_far.load() < rt_near) g_rt_far = rt_near;
+          SaveConfig();
+        }
+        ImGui::SetItemTooltip("Distance around the camera where moving trees update shadows at full speed.");
+        if (ImGui::SliderFloat("Reduced-Speed Radius", &rt_far, rt_near, 120.0f, "%.0f m")) {
+          g_rt_far = rt_far;
+          SaveConfig();
+        }
+        ImGui::SetItemTooltip("Distance beyond which distant foliage updates shadows less frequently to save FPS.");
+        ImGui::TreePop();
       }
-      float rt_near = g_rt_near.load();
-      float rt_far = g_rt_far.load();
-      if (ImGui::SliderFloat("RT refit near (m)", &rt_near, 0.0f, 60.0f, "%.0f m")) {
-        g_rt_near = rt_near;
-        if (g_rt_far.load() < rt_near) g_rt_far = rt_near;
-        SaveConfig();
-      }
-      if (ImGui::SliderFloat("RT refit far (m)", &rt_far, rt_near, 120.0f, "%.0f m")) {
-        g_rt_far = rt_far;
-        SaveConfig();
-      }
-      if (ImGui::SliderFloat("RR grass stability mask (Preset F)", &g_config.rr_veg_responsivity, -1.0f, 0.0f, "%.2f")) {
-        SaveConfig();
-      }
-      ImGui::SetItemTooltip("Feeds DLSS-RR's signed R8_SNORM pInResponsivityMask on vegetation (Preset F). Negative "
-                            "values (-0.25 to -0.60) reduce shimmering on swaying grass; 0.00 disables the mask.");
       ImGui::Unindent();
     } else if (g_config.enabled && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
       ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "  recommended: the game's ray tracing is on");
