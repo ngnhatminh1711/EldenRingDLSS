@@ -91,6 +91,12 @@ class WindPort {
   uint64_t draws() const { return draws_.load(); }
   uint64_t merges() const { return merges_.load(); }
   uint64_t replaced_draws() const { return replaced_.load(); }
+  uint64_t bytes() const {
+    uint64_t total = 0;
+    if (velocity_ != nullptr) total += static_cast<uint64_t>(width_) * height_ * 4ull;
+    if (depth_ != nullptr) total += static_cast<uint64_t>(width_) * height_ * 4ull;
+    return total;
+  }
 
  private:
   ID3D12Device* device_ = nullptr;

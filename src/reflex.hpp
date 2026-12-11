@@ -32,9 +32,11 @@ class Reflex {
   uint32_t fps_limit() const { return fps_limit_.load(std::memory_order_relaxed); }
 
   // Median end-to-end PC render latency (simStart -> gpuRenderEnd) in milliseconds from the driver's recent reports,
-  // or 0.0f when unavailable. Also updates cached GPU busy time (gpuRenderStart -> gpuRenderEnd).
+  // or 0.0f when unavailable. Also updates cached GPU busy, CPU simulation, and OS render-queue durations.
   float QueryPcLatencyMs();
   float gpu_busy_ms() const { return gpu_busy_ms_.load(std::memory_order_relaxed); }
+  float cpu_sim_ms() const { return cpu_sim_ms_.load(std::memory_order_relaxed); }
+  float os_queue_ms() const { return os_queue_ms_.load(std::memory_order_relaxed); }
 
   // Around the swap chain's Present, on the presenting thread: the present markers, then the sleep and the next
   // frame's simulation start.
@@ -72,6 +74,8 @@ class Reflex {
   std::atomic<bool> submit_marked_{false};
   std::atomic<uint64_t> sleep_us_{0}, sleep_max_us_{0}, sleep_count_{0};  // since the last Timeline()
   std::atomic<float> gpu_busy_ms_{0.0f};
+  std::atomic<float> cpu_sim_ms_{0.0f};
+  std::atomic<float> os_queue_ms_{0.0f};
   std::mutex mutex_;
 };
 

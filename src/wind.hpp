@@ -142,6 +142,12 @@ class WindMotion {
   size_t pipeline_count() const;
   size_t full_pipeline_count() const;
   size_t skin_pipeline_count() const;
+  uint64_t bytes() const {
+    uint64_t total = 0;
+    for (ID3D12Resource* r : {prev_, cur_, ring_, tree_table_, tree_ring_})
+      if (r != nullptr) total += r->GetDesc().Width;
+    return total;
+  }
 
  private:
   struct Root {

@@ -42,6 +42,9 @@ class RrGuides {
   ID3D12Resource* diffuse_albedo() const { return targets_[1]; }
   ID3D12Resource* specular_albedo() const { return targets_[2]; }
   bool ready() const { return pso_ != nullptr; }
+  uint64_t bytes() const {
+    return targets_[0] != nullptr ? static_cast<uint64_t>(width_) * height_ * 16ull : 0ull;
+  }
   const std::string& status() const { return status_; }
 
  private:

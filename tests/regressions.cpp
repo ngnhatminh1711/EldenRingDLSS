@@ -167,6 +167,7 @@ void CheckGpuWrappers(const std::wstring& sdk_dir) {
   Check(dlss.Create(list.Get(), 3840, 2160, FeatureRenderSize(3840, 1920, 0.67f),
                     FeatureRenderSize(2160, 1080, 0.67f), 0.67f, 0, true, false, true), dlss.status().c_str());
   Check(dlss.feature_rr() && dlss.accepts(2572, 1448), "real RR feature must accept the increased render size");
+  Check(dlss.vram_bytes() > 0, "NGX_DLSSD_GET_STATS_2 must report positive VRAM usage for RR feature");
   Check(SUCCEEDED(list->Close()), "close RR creation list");
   queue->ExecuteCommandLists(1, lists);
   Check(SUCCEEDED(queue->Signal(fence.Get(), 2)), "signal RR creation");
@@ -1032,6 +1033,57 @@ void CheckStretchAndBlur() {
     Check(std::fabs(r_out - 0.003f) < 0.0005f && std::fabs(g_out - 0.004f) < 0.0005f,
           "RCAS on R11G11B10_FLOAT must preserve dark rock values exactly on flat regions");
 
+    // Zero-copy Rcas::RunDirect test: target with ALLOW_UNORDERED_ACCESS must write directly with 0 internal bytes.
+    {
+      erdlss::Rcas direct_rcas;
+      Check(direct_rcas.Init(device.Get(), &ring), "direct_rcas Init");
+      auto direct_dst = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_RENDER_TARGET);
+      auto no_uav_dst = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                 D3D12_RESOURCE_STATE_RENDER_TARGET);
+      Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset list RunDirect");
+      bool wrote_direct = false;
+      ID3D12Resource* const d_out = direct_rcas.RunDirect(list.Get(), hdr_tex.Get(), direct_dst.Get(),
+                                                          D3D12_RESOURCE_STATE_RENDER_TARGET, kW, kH,
+                                                          DXGI_FORMAT_R16G16B16A16_FLOAT, 0.8f, 13.2f, 3, &wrote_direct);
+      Check(wrote_direct && d_out == direct_dst.Get() && direct_rcas.last_was_direct() && direct_rcas.bytes() == 0,
+            "RunDirect on UAV-capable target must write directly with 0 internal VRAM");
+      // Read back direct_dst (left in RENDER_TARGET state by RunDirect) to verify sharpened pixels.
+      const D3D12_RESOURCE_BARRIER d_to_src =
+          erdlss::Transition(direct_dst.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->ResourceBarrier(1, &d_to_src);
+      D3D12_TEXTURE_COPY_LOCATION d_sl = {direct_dst.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+      D3D12_TEXTURE_COPY_LOCATION d_dl = {rcas_rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {rcas_fp}};
+      list->CopyTextureRegion(&d_dl, 0, 0, 0, &d_sl, nullptr);
+      // Also verify graceful fallback when target lacks ALLOW_UNORDERED_ACCESS.
+      bool wrote_fallback = true;
+      ID3D12Resource* const fb_out = direct_rcas.RunDirect(list.Get(), hdr_tex.Get(), no_uav_dst.Get(),
+                                                           D3D12_RESOURCE_STATE_RENDER_TARGET, kW, kH,
+                                                           DXGI_FORMAT_R16G16B16A16_FLOAT, 0.8f, 13.2f, 4,
+                                                           &wrote_fallback);
+      Check(!wrote_fallback && fb_out != nullptr && fb_out != no_uav_dst.Get() && !direct_rcas.last_was_direct() &&
+                direct_rcas.bytes() > 0,
+            "RunDirect on non-UAV target must seamlessly fall back to internal buffer");
+      Check(SUCCEEDED(list->Close()), "close RunDirect list");
+      ID3D12CommandList* cl4 = list.Get();
+      queue->ExecuteCommandLists(1, &cl4);
+      HANDLE ev4 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      Check(ev4 != nullptr && SUCCEEDED(queue->Signal(fence.Get(), 4)) && SUCCEEDED(fence->SetEventOnCompletion(4, ev4)) &&
+                WaitForSingleObject(ev4, 10000) == WAIT_OBJECT_0,
+            "wait RunDirect");
+      CloseHandle(ev4);
+      void* p4 = nullptr;
+      Check(SUCCEEDED(rcas_rb->Map(0, &range, &p4)) && p4 != nullptr, "map RunDirect readback");
+      const auto* px_mid = reinterpret_cast<const DirectX::PackedVector::HALF*>(
+          static_cast<const uint8_t*>(p4) + 16 * rcas_fp.Footprint.RowPitch + 16 * 8);
+      const float direct_mid_r = DirectX::PackedVector::XMConvertHalfToFloat(px_mid[0]);
+      rcas_rb->Unmap(0, nullptr);
+      Check(std::isfinite(direct_mid_r) && direct_mid_r > 0.61f && direct_mid_r < 1.5f,
+            "RunDirect must write sharpened HDR pixels straight into the external target");
+      direct_rcas.Shutdown();
+    }
+
     rcas.Trim(700, false);
     rcas.Trim(710, false);
     rcas.Shutdown();
@@ -1193,6 +1245,66 @@ void CheckTelemetryAndVramGuard() {
         "PNG file must start with valid PNG signature");
   Check(pbytes[12] == 'I' && pbytes[13] == 'H' && pbytes[14] == 'D' && pbytes[15] == 'R',
         "PNG file must contain IHDR chunk");
+
+  // VRAM Guard Tier 2 emergency hysteresis (+3% trip, -4% resume).
+  erdlss::VramGuardState t2;
+  Check(t2.UpdateTier2(true, 94.0f, 92, 1000) == 0 && !t2.tier2_paused, "94% is below Tier 2 threshold (95%)");
+  Check(t2.UpdateTier2(true, 95.5f, 92, 1000) == 0 && !t2.tier2_paused, "Tier 2 must wait 2s before tripping");
+  Check(t2.UpdateTier2(true, 95.5f, 92, 3000) == +1 && t2.tier2_paused, "sustained >=95% for 2s must trip Tier 2");
+  Check(t2.UpdateTier2(true, 90.0f, 92, 8000) == 0 && t2.tier2_paused, "90% stays in Tier 2 hysteresis (>88%)");
+  Check(t2.UpdateTier2(true, 87.5f, 92, 9000) == 0 && t2.tier2_paused, "Tier 2 recovery must wait 3s");
+  Check(t2.UpdateTier2(true, 87.5f, 92, 12000) == -1 && !t2.tier2_paused, "sustained <=88% for 3s must recover Tier 2");
+  Check(t2.UpdateTier2(true, 96.0f, 92, 15000) == 0 && t2.UpdateTier2(true, 96.0f, 92, 17000) == +1,
+        "Tier 2 must re-trip cleanly");
+  Check(t2.UpdateTier2(false, 96.0f, 92, 18000) == -1 && !t2.tier2_paused, "disabling Tier 2 recovers immediately");
+
+  // In-game BenchmarkRecorder lifecycle, percentiles, GPU-bound %, and CSV export.
+  erdlss::BenchmarkRecorder bench;
+  bench.Start(10, 1000, "DLSS 71% FG2x");
+  Check(bench.running && std::fabs(bench.RemainingSec(3500) - 7.5f) < 0.01f, "BenchmarkRecorder remaining countdown");
+  for (int i = 0; i < 98; ++i)
+    Check(!bench.RecordFrame(10.0f, 24.0f, 9.2f, 0.71f, 5400.0f, 2, 1000 + static_cast<uint64_t>(i + 1) * 100),
+          "benchmark must stay running before duration elapses");
+  Check(!bench.RecordFrame(40.0f, 32.0f, 12.0f, 0.71f, 5800.0f, 2, 10900), "spike frame before end");
+  Check(bench.RecordFrame(10.0f, 24.0f, 9.2f, 0.71f, 5500.0f, 2, 11000), "benchmark must finalize at duration");
+  Check(!bench.running && bench.last.valid && bench.last.frames == 100, "finalized benchmark frame count");
+  Check(bench.last.avg_base_fps > 95.0f && bench.last.avg_base_fps < 98.0f, "benchmark avg base FPS");
+  Check(bench.last.avg_disp_fps > 190.0f && bench.last.avg_disp_fps < 200.0f, "benchmark avg displayed FPS (2x FG)");
+  Check(bench.last.stutters == 1, "benchmark must count 40ms spike as 1 stutter");
+  Check(std::fabs(bench.last.peak_vram_mb - 5800.0f) < 0.1f, "benchmark peak VRAM tracking");
+  Check(bench.last.gpu_bound_pct > 95.0f, "99/100 frames at 92% GPU busy -> >95% GPU-bound");
+  const std::string csv = bench.FormatCsv();
+  Check(csv.find("frame,frame_time_ms,base_fps,disp_fps") == 0 && csv.find("\n100,10.000,") != std::string::npos,
+        "FormatCsv must emit valid header and 100 data rows");
+
+  // ComputeRrCameraMatrices sanity check (analytic perspective inverse recovers view rotation & unjittered projection).
+  erdlss::FgCamera cam;
+  // Column-major row-vector perspective matrix P with non-zero TAA jitter (jx=0.002, jy=-0.001).
+  double p_rm[4][4] = {};
+  p_rm[0][0] = 1.0;
+  p_rm[1][1] = 1.7777778;
+  p_rm[2][0] = 0.002;
+  p_rm[2][1] = -0.001;
+  p_rm[2][2] = -0.0001;
+  p_rm[2][3] = 1.0;
+  p_rm[3][2] = 0.1;
+  // 90-degree Y rotation view matrix V: x' = -z, y' = y, z' = x.
+  double v_rm[4][4] = {{0, 0, 1, 0}, {0, 1, 0, 0}, {-1, 0, 0, 0}, {0, 0, 0, 1}};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      cam.proj[c * 4 + r] = static_cast<float>(p_rm[r][c]);
+      double acc = 0.0;
+      for (int k = 0; k < 4; ++k) acc += v_rm[r][k] * p_rm[k][c];
+      cam.view_proj[c * 4 + r] = static_cast<float>(acc);
+    }
+  }
+  float w2v[16] = {}, v2c[16] = {};
+  Check(ComputeRrCameraMatrices(cam, w2v, v2c), "ComputeRrCameraMatrices must succeed for valid jittered FgCamera");
+  Check(std::fabs(w2v[2] - 1.0f) < 1e-4f && std::fabs(w2v[5] - 1.0f) < 1e-4f && std::fabs(w2v[8] + 1.0f) < 1e-4f &&
+            std::fabs(w2v[15] - 1.0f) < 1e-4f,
+        "ComputeRrCameraMatrices must recover exact camera rotation matrix in world_to_view");
+  Check(std::fabs(v2c[0] - 1.0f) < 1e-4f && std::fabs(v2c[8]) < 1e-6f && std::fabs(v2c[9]) < 1e-6f,
+        "ComputeRrCameraMatrices must output strictly unjittered view_to_clip");
 }
 }  // namespace
 

@@ -154,7 +154,8 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   // mode's largest (that would make presets L and M cost a full-size input).
   const Mode& mode = PickMode(scale);
   uint32_t max_w = 0, max_h = 0, min_w = 0, min_h = 0;
-  if (cached_opt_w_ == width && cached_opt_h_ == height && cached_opt_mode_ == static_cast<int>(mode.value)) {
+  if (cached_opt_w_ == width && cached_opt_h_ == height && cached_opt_mode_ == static_cast<int>(mode.value) &&
+      cached_opt_rr_ == ray_reconstruction) {
     min_w = cached_min_w_;
     min_h = cached_min_h_;
     max_w = cached_max_w_;
@@ -164,15 +165,20 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     float sharpness = 0;
     NVSDK_NGX_Parameter* caps = nullptr;
     if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps)) && caps != nullptr) {
-      if (NVSDK_NGX_FAILED(NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h,
-                                                         &max_w, &max_h, &min_w, &min_h, &sharpness)))
-        max_w = 0;
+      const NVSDK_NGX_Result opt_res =
+          ray_reconstruction
+              ? NGX_DLSSD_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h, &max_w, &max_h,
+                                               &min_w, &min_h, &sharpness)
+              : NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h, &max_w, &max_h,
+                                              &min_w, &min_h, &sharpness);
+      if (NVSDK_NGX_FAILED(opt_res)) max_w = 0;
       NVSDK_NGX_D3D12_DestroyParameters(caps);
     }
     if (max_w == 0 || max_h == 0 || min_w > max_w || min_h > max_h) min_w = min_h = 1;  // no usable answer
     cached_opt_w_ = width;
     cached_opt_h_ = height;
     cached_opt_mode_ = static_cast<int>(mode.value);
+    cached_opt_rr_ = ray_reconstruction;
     cached_min_w_ = min_w;
     cached_min_h_ = min_h;
     cached_max_w_ = max_w;
@@ -198,6 +204,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     create.InTargetHeight = height;
     create.InPerfQualityValue = mode.value;
     create.InFeatureCreateFlags = flags;
+    if (hdr && auto_exposure) create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, params_, &create);
   } else {
     NVSDK_NGX_DLSS_Create_Params create = {};
@@ -225,14 +232,26 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   hdr_ = hdr;
   auto_exposure_ = auto_exposure;
   rr_ = ray_reconstruction;
+  vram_bytes_ = 0;
+  {
+    NVSDK_NGX_Parameter* stats_caps = nullptr;
+    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&stats_caps)) && stats_caps != nullptr) {
+      unsigned long long vram = 0;
+      unsigned int opt_level = 0, is_dev = 0;
+      const NVSDK_NGX_Result sr =
+          ray_reconstruction ? NGX_DLSSD_GET_STATS_2(stats_caps, &vram, &opt_level, &is_dev)
+                             : NGX_DLSS_GET_STATS_2(stats_caps, &vram, &opt_level, &is_dev);
+      if (NVSDK_NGX_SUCCEED(sr)) vram_bytes_ = static_cast<uint64_t>(vram);
+      NVSDK_NGX_D3D12_DestroyParameters(stats_caps);
+    }
+  }
   char text[192];
   std::snprintf(text, sizeof(text), "running %s%s (preset %d), render %ux%u to %ux%u, output %ux%u (%s)",
                 ray_reconstruction ? "Ray Reconstruction " : "", mode.name, preset, min_w, min_h, max_w, max_h, width,
                 height,
-                ray_reconstruction ? "no exposure"
-                : !hdr             ? "after tonemapping"
-                : auto_exposure    ? "auto-exposure"
-                                   : "game exposure");
+                !hdr            ? "after tonemapping"
+                : auto_exposure ? "auto-exposure"
+                                : "game exposure");
   status_ = text;
   return true;
 }
@@ -243,6 +262,7 @@ void Dlss::ReleaseFeature() {
   rr_ = false;
   width_ = height_ = 0;
   min_width_ = min_height_ = max_width_ = max_height_ = 0;
+  vram_bytes_ = 0;
 }
 
 bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
@@ -264,6 +284,11 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
     eval.InReset = in.reset ? 1 : 0;
     eval.InMVScaleX = in.mv_scale_x;
     eval.InMVScaleY = in.mv_scale_y;
+    eval.pInExposureTexture = in.exposure;
+    eval.InPreExposure = 1.0f;
+    eval.pInResponsivityMask = in.responsivity_mask;
+    eval.pInWorldToViewMatrix = in.world_to_view;
+    eval.pInViewToClipMatrix = in.view_to_clip;
     eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
     const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, params_, &eval);
     if (NVSDK_NGX_FAILED(result)) {

@@ -8,6 +8,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
 
 namespace erdlss {
 
@@ -102,6 +105,12 @@ struct VramGuardState {
   uint64_t high_since_ms = 0;
   uint64_t low_since_ms = 0;
 
+  // Tier 2 (optional emergency guard for 8 GB GPUs): trips at min(99, threshold + 3)% to pause Tree Wind / lower
+  // Auto-DRS ceiling before WDDM shared-RAM thrashing, resuming below (threshold - 4)%.
+  bool tier2_paused = false;
+  uint64_t t2_high_since_ms = 0;
+  uint64_t t2_low_since_ms = 0;
+
   // Returns +1 when newly paused, -1 when newly resumed, 0 when unchanged.
   int Update(bool enabled, float vram_pct, int threshold_pct, uint64_t now_ms) {
     if (!enabled || vram_pct <= 0.0f) {
@@ -138,6 +147,48 @@ struct VramGuardState {
         }
       } else {
         low_since_ms = 0;
+      }
+    }
+    return 0;
+  }
+
+  // Returns +1 when Tier 2 newly trips, -1 when newly recovered, 0 when unchanged.
+  int UpdateTier2(bool enabled, float vram_pct, int threshold_pct, uint64_t now_ms) {
+    if (!enabled || vram_pct <= 0.0f) {
+      t2_high_since_ms = 0;
+      t2_low_since_ms = 0;
+      if (tier2_paused) {
+        tier2_paused = false;
+        return -1;
+      }
+      return 0;
+    }
+    const float base = static_cast<float>(std::clamp(threshold_pct, 80, 98));
+    const float high_mark = std::min(99.0f, base + 3.0f);
+    const float low_mark = std::max(74.0f, base - 4.0f);
+    if (!tier2_paused) {
+      t2_low_since_ms = 0;
+      if (vram_pct >= high_mark) {
+        if (t2_high_since_ms == 0) t2_high_since_ms = now_ms;
+        if (now_ms >= t2_high_since_ms + kTripDelayMs) {
+          tier2_paused = true;
+          t2_high_since_ms = 0;
+          return +1;
+        }
+      } else {
+        t2_high_since_ms = 0;
+      }
+    } else {
+      t2_high_since_ms = 0;
+      if (vram_pct <= low_mark) {
+        if (t2_low_since_ms == 0) t2_low_since_ms = now_ms;
+        if (now_ms >= t2_low_since_ms + kResumeDelayMs) {
+          tier2_paused = false;
+          t2_low_since_ms = 0;
+          return -1;
+        }
+      } else {
+        t2_low_since_ms = 0;
       }
     }
     return 0;
@@ -231,6 +282,161 @@ struct AutoDrsController {
     last_change_ms = 0;
     last_direction = 0;
     cpu_limited_skip = false;
+  }
+};
+
+// Timed in-game benchmark recorder (stores every frame in the capture window, computes exact percentiles,
+// supports A/B run comparison and Excel/CapFrameX-compatible CSV export).
+struct BenchmarkSample {
+  float frame_ms = 0.0f;
+  float pc_lat_ms = 0.0f;
+  float gpu_busy_ms = 0.0f;
+  float render_scale = 1.0f;
+  float vram_mb = 0.0f;
+  uint32_t fg_mult = 1;
+};
+
+struct BenchmarkSummary {
+  bool valid = false;
+  std::string label;
+  uint32_t frames = 0;
+  float duration_sec = 0.0f;
+  float avg_ms = 0.0f;
+  float avg_base_fps = 0.0f;
+  float avg_disp_fps = 0.0f;
+  float low1_fps = 0.0f;
+  float low01_fps = 0.0f;
+  float p99_ms = 0.0f;
+  uint32_t stutters = 0;
+  float avg_lat_ms = 0.0f;
+  float avg_gpu_ms = 0.0f;
+  float gpu_bound_pct = 0.0f;
+  float peak_vram_mb = 0.0f;
+};
+
+struct BenchmarkRecorder {
+  bool running = false;
+  uint64_t start_ms = 0;
+  uint64_t duration_ms = 15000;
+  std::string label;
+  std::vector<BenchmarkSample> samples;
+  BenchmarkSummary last;
+
+  void Start(uint32_t duration_sec, uint64_t now_ms, std::string run_label) {
+    running = true;
+    start_ms = now_ms;
+    duration_ms = static_cast<uint64_t>(std::clamp(duration_sec, 5u, 120u)) * 1000ull;
+    label = std::move(run_label);
+    samples.clear();
+    samples.reserve(static_cast<size_t>(duration_sec) * 120u);
+  }
+
+  void Cancel() {
+    running = false;
+    samples.clear();
+  }
+
+  float RemainingSec(uint64_t now_ms) const {
+    if (!running || now_ms <= start_ms) return static_cast<float>(duration_ms) / 1000.0f;
+    const uint64_t elapsed = now_ms - start_ms;
+    if (elapsed >= duration_ms) return 0.0f;
+    return static_cast<float>(duration_ms - elapsed) / 1000.0f;
+  }
+
+  // Records one frame; returns true on the exact frame the timed capture completes and updates `last`.
+  bool RecordFrame(float frame_ms, float pc_lat_ms, float gpu_busy_ms, float render_scale, float vram_mb,
+                   uint32_t fg_mult, uint64_t now_ms) {
+    if (!running) return false;
+    if (frame_ms > 0.0f) {
+      BenchmarkSample s;
+      s.frame_ms = std::clamp(frame_ms, 0.1f, 1000.0f);
+      s.pc_lat_ms = std::max(0.0f, pc_lat_ms);
+      s.gpu_busy_ms = std::max(0.0f, gpu_busy_ms);
+      s.render_scale = render_scale;
+      s.vram_mb = std::max(0.0f, vram_mb);
+      s.fg_mult = std::max(1u, fg_mult);
+      samples.push_back(s);
+    }
+    if (now_ms >= start_ms + duration_ms) {
+      Finalize(now_ms);
+      return true;
+    }
+    return false;
+  }
+
+  void Finalize(uint64_t now_ms) {
+    running = false;
+    BenchmarkSummary out;
+    out.label = label;
+    out.frames = static_cast<uint32_t>(samples.size());
+    out.duration_sec = now_ms > start_ms ? static_cast<float>(now_ms - start_ms) / 1000.0f : 0.0f;
+    if (samples.empty()) {
+      last = out;
+      return;
+    }
+    std::vector<float> ft;
+    ft.reserve(samples.size());
+    double sum_ms = 0.0, sum_disp_fps = 0.0, sum_lat = 0.0, sum_gpu = 0.0;
+    uint32_t lat_n = 0, gpu_n = 0, gpu_bound_n = 0;
+    float peak_vram = 0.0f;
+    for (const BenchmarkSample& s : samples) {
+      ft.push_back(s.frame_ms);
+      sum_ms += s.frame_ms;
+      sum_disp_fps += (1000.0 / s.frame_ms) * static_cast<double>(s.fg_mult);
+      if (s.pc_lat_ms > 0.05f) {
+        sum_lat += s.pc_lat_ms;
+        ++lat_n;
+      }
+      if (s.gpu_busy_ms > 0.05f) {
+        sum_gpu += s.gpu_busy_ms;
+        ++gpu_n;
+        if (ClassifyBottleneck(s.frame_ms, s.gpu_busy_ms) == 1) ++gpu_bound_n;
+      }
+      if (s.vram_mb > peak_vram) peak_vram = s.vram_mb;
+    }
+    const double avg_ms = sum_ms / static_cast<double>(samples.size());
+    uint32_t stutters = 0;
+    const float spike_thresh = std::max(33.3f, static_cast<float>(avg_ms * 2.0));
+    for (float ms : ft)
+      if (ms < 500.0f && ms > spike_thresh) ++stutters;
+
+    std::sort(ft.begin(), ft.end());
+    const size_t n = ft.size();
+    const size_t tail1 = std::max<size_t>(1, (n + 99) / 100);
+    const size_t tail01 = std::max<size_t>(1, (n + 999) / 1000);
+    double s1 = 0.0, s01 = 0.0;
+    for (size_t i = n - tail1; i < n; ++i) s1 += ft[i];
+    for (size_t i = n - tail01; i < n; ++i) s01 += ft[i];
+    const size_t p99_idx = std::min(n - 1, (n * 99) / 100);
+
+    out.valid = true;
+    out.avg_ms = static_cast<float>(avg_ms);
+    out.avg_base_fps = avg_ms > 0.0 ? static_cast<float>(1000.0 / avg_ms) : 0.0f;
+    out.avg_disp_fps = static_cast<float>(sum_disp_fps / static_cast<double>(samples.size()));
+    out.low1_fps = s1 > 0.0 ? static_cast<float>(1000.0 / (s1 / static_cast<double>(tail1))) : 0.0f;
+    out.low01_fps = s01 > 0.0 ? static_cast<float>(1000.0 / (s01 / static_cast<double>(tail01))) : 0.0f;
+    out.p99_ms = ft[p99_idx];
+    out.stutters = stutters;
+    out.avg_lat_ms = lat_n > 0 ? static_cast<float>(sum_lat / static_cast<double>(lat_n)) : 0.0f;
+    out.avg_gpu_ms = gpu_n > 0 ? static_cast<float>(sum_gpu / static_cast<double>(gpu_n)) : 0.0f;
+    out.gpu_bound_pct = gpu_n > 0 ? (100.0f * static_cast<float>(gpu_bound_n) / static_cast<float>(gpu_n)) : 0.0f;
+    out.peak_vram_mb = peak_vram;
+    last = out;
+  }
+
+  std::string FormatCsv() const {
+    std::string csv = "frame,frame_time_ms,base_fps,disp_fps,pc_latency_ms,gpu_busy_ms,render_scale_pct,vram_mb\n";
+    csv.reserve(csv.size() + samples.size() * 64);
+    char line[160];
+    for (size_t i = 0; i < samples.size(); ++i) {
+      const BenchmarkSample& s = samples[i];
+      const float base_fps = s.frame_ms > 0.0f ? 1000.0f / s.frame_ms : 0.0f;
+      std::snprintf(line, sizeof(line), "%zu,%.3f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f\n", i + 1, s.frame_ms, base_fps,
+                    base_fps * static_cast<float>(s.fg_mult), s.pc_lat_ms, s.gpu_busy_ms, s.render_scale * 100.0f,
+                    s.vram_mb);
+      csv += line;
+    }
+    return csv;
   }
 };
 

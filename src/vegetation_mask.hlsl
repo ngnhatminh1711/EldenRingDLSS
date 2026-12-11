@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 Texture2D<uint> g_Stencil : register(t0);
-RWTexture2D<unorm float> g_Mask : register(u0);
+RWTexture2D<float> g_Mask : register(u0);
 
 cbuffer Params : register(b0) {
   float g_Strength;

@@ -30,10 +30,14 @@ struct DlssInputs {
   float mv_scale_y = 1.0f;
   bool reset = false;
   float frame_time_ms = 0.0f;
-  // Ray Reconstruction only (rr_guides.hpp): world normals with roughness in alpha, diffuse and specular albedo.
+  // Ray Reconstruction only (rr_guides.hpp): world normals with roughness in alpha, diffuse and specular albedo,
+  // optional signed responsivity mask (R8_SNORM, negative favors stability on grass under Preset F), and camera matrices.
   ID3D12Resource* normal_roughness = nullptr;
   ID3D12Resource* diffuse_albedo = nullptr;
   ID3D12Resource* specular_albedo = nullptr;
+  ID3D12Resource* responsivity_mask = nullptr;
+  float* world_to_view = nullptr;
+  float* view_to_clip = nullptr;
 };
 
 // The preset NVIDIA's default picks for the quality mode a render scale maps to: "K", "M" or "L".
@@ -81,6 +85,7 @@ class Dlss {
   }
   bool feature_hdr() const { return hdr_; }
   bool feature_auto_exposure() const { return auto_exposure_; }
+  uint64_t vram_bytes() const { return vram_bytes_; }
   const std::string& status() const { return status_; }
 
  private:
@@ -97,7 +102,9 @@ class Dlss {
   uint32_t min_width_ = 0, min_height_ = 0, max_width_ = 0, max_height_ = 0;
   uint32_t cached_opt_w_ = 0, cached_opt_h_ = 0;
   int cached_opt_mode_ = -1;
+  bool cached_opt_rr_ = false;
   uint32_t cached_min_w_ = 0, cached_min_h_ = 0, cached_max_w_ = 0, cached_max_h_ = 0;
+  uint64_t vram_bytes_ = 0;
   bool hdr_ = true;
   bool auto_exposure_ = true;
   std::string status_ = "not initialized";

@@ -68,16 +68,28 @@ class FrameGeneration {
   int mode() const { return mode_.load(); }
   int max_multiplier() const { return static_cast<int>(max_generated_.load()) + 1; }
   bool dynamic_supported() const { return dynamic_supported_.load(); }
+  bool vsync_supported() const { return vsync_supported_.load(std::memory_order_relaxed); }
   bool generating() const { return generating_.load(std::memory_order_relaxed); }
   uint32_t presented_multiplier() const { return presented_multiplier_.load(std::memory_order_relaxed); }
+  uint64_t estimated_vram_bytes() const { return estimated_vram_bytes_.load(std::memory_order_relaxed); }
+  uint64_t ui_target_bytes() const { return ui_target_bytes_.load(std::memory_order_relaxed); }
+
+  // Official Streamline DLSS-G tuning controls:
+  void SetMenuDetection(bool on) { menu_detection_.store(on, std::memory_order_relaxed); }
+  void SetDynamicResolution(bool on) { dynamic_res_.store(on, std::memory_order_relaxed); }
+  void SetDynamicTargetFps(float fps) { dynamic_target_fps_.store(fps, std::memory_order_relaxed); }
+  void SetShowOnlyInterpolated(bool on) { show_only_interpolated_.store(on, std::memory_order_relaxed); }
+  void SetDepthSeparation(float sep) { depth_separation_.store(sep, std::memory_order_relaxed); }
 
   // Reflex low-latency mode: 0 off, 1 on, 2 on + boost (at least 1 while frame generation runs).
   void SetReflex(int mode) { reflex_.store(mode < 0 ? 0 : (mode > 2 ? 2 : mode), std::memory_order_relaxed); }
   // Optional Reflex base-FPS limiter (0 = unlimited, 30..240 = base rendered FPS cap via frameLimitUs).
   void SetFpsLimit(uint32_t fps) { fps_limit_.store(fps, std::memory_order_relaxed); }
-  // Live median PC render latency and GPU busy time (ms) reported by Streamline's Reflex state (0.0f if unavailable).
+  // Live median Reflex pipeline breakdown (ms) reported by Streamline's Reflex state (0.0f if unavailable).
   float pc_latency_ms() const { return pc_latency_ms_.load(std::memory_order_relaxed); }
   float gpu_busy_ms() const { return gpu_busy_ms_.load(std::memory_order_relaxed); }
+  float cpu_sim_ms() const { return cpu_sim_ms_.load(std::memory_order_relaxed); }
+  float os_queue_ms() const { return os_queue_ms_.load(std::memory_order_relaxed); }
 
   // At the TAA: the frame's camera and its depth and motion vectors.
   void TagScene(const FgSceneInputs& in);
@@ -118,6 +130,16 @@ class FrameGeneration {
   std::atomic<uint32_t> fps_limit_{0};  // 0 unlimited, else base FPS cap
   std::atomic<float> pc_latency_ms_{0.0f};
   std::atomic<float> gpu_busy_ms_{0.0f};
+  std::atomic<float> cpu_sim_ms_{0.0f};
+  std::atomic<float> os_queue_ms_{0.0f};
+  std::atomic<bool> menu_detection_{true};
+  std::atomic<bool> dynamic_res_{false};
+  std::atomic<float> dynamic_target_fps_{0.0f};
+  std::atomic<bool> show_only_interpolated_{false};
+  std::atomic<float> depth_separation_{40.0f};
+  std::atomic<bool> vsync_supported_{false};
+  std::atomic<uint64_t> estimated_vram_bytes_{0};
+  std::atomic<uint64_t> ui_target_bytes_{0};
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged
   std::atomic<uint32_t> ui_frame_{0};       // the frame whose UI images were tagged
@@ -134,6 +156,8 @@ class FrameGeneration {
 
   // Present thread only.
   int applied_mode_ = -2;  // last options sent (-2: none yet)
+  uint32_t applied_flags_ = ~0u;
+  float applied_dynamic_fps_ = -1.0f;
   uint32_t applied_generated_ = 0;
   int applied_reflex_ = -1;
   uint32_t applied_limit_us_ = ~0u;

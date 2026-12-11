@@ -29,6 +29,18 @@ class Stretch {
   // Retires scratch textures when upscaling is off and frees deferred resources once past 8 frames.
   void Trim(uint64_t frame, bool keep);
   bool ready() const { return rs_ != nullptr; }
+  uint64_t bytes() {
+    std::lock_guard lock(temps_mutex_);
+    uint64_t total = 0;
+    for (const Temp& t : temps_) {
+      if (t.res == nullptr) continue;
+      const uint64_t bpp = (t.format == DXGI_FORMAT_R32G8X24_TYPELESS || t.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                               ? 8ull
+                               : 4ull;
+      total += static_cast<uint64_t>(t.width) * t.height * bpp;
+    }
+    return total;
+  }
   const std::string& status() const { return status_; }
   uint64_t runs() const { return runs_; }
 

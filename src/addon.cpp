@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 #include <winver.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -316,7 +317,17 @@ struct Config {
   float hud_opacity = 0.68f;
   bool show_toasts = true;
   bool vram_guard = false;
+  bool vram_guard_tier2 = false;  // optional emergency tier: pauses Tree Wind & caps Auto-DRS at threshold+3%
   int vram_guard_pct = 92;
+  // Suite 4: Official NVIDIA Streamline DLSS-G flags, RR vegetation responsivity, Multi-mode Compare, and Benchmark.
+  bool fg_menu_detection = true;
+  float fg_dynamic_target_fps = 0.0f;  // 0 = display refresh rate (Dynamic MFG on RTX 50)
+  float fg_depth_separation = 40.0f;   // sl::Constants::minRelativeLinearDepthObjectSeparation (5..120)
+  bool fg_show_only_interpolated = false;  // dev flag: eShowOnlyInterpolatedFrame
+  float rr_veg_responsivity = 0.0f;    // [-1..0] negative favors stability on grass under RR Preset F
+  int compare_mode = 0;                // 0 = Native TAA, 1 = RCAS OFF, 2 = Wind+NPC MV OFF
+  int benchmark_key = 0;               // 0 = disabled
+  int benchmark_duration_sec = 15;     // 10 / 15 / 30 / 60s
 };
 
 constexpr float kMinRenderScale = 0.33f;
@@ -329,10 +340,17 @@ std::string g_profile_names[3] = {"Profile 1", "Profile 2", "Profile 3"};
 std::string g_profile_summaries[3];
 int g_active_profile_slot = 0;       // last loaded profile slot (1..3) for ProfileCycleKey
 std::atomic<bool> g_compare_active{false};
+int g_compare_active_mode = 0;
 bool g_compare_prev_enabled = false;
+bool g_compare_prev_rcas = false;
+bool g_compare_prev_wind = false;
+bool g_compare_prev_npc = false;
 std::atomic<int> g_png_shot_pending{0};  // 2: skip HUD next overlay, 1: capture back buffer cleanly, 0: idle
 int g_display_refresh_hz = 60;
 std::string g_gpu_name = "Unknown GPU";
+std::atomic<bool> g_window_focused{true};
+std::atomic<uint64_t> g_dlss_vram_bytes{0};
+std::atomic<uint64_t> g_output_bytes{0};
 
 struct DllVersions {
   std::string dlss;
@@ -348,11 +366,13 @@ std::atomic<float> g_dlss_min_scale{0.50f};
 std::atomic<uint64_t> g_last_scene_frame{0};
 std::atomic<float> g_pc_latency_ms{0.0f};
 std::atomic<float> g_gpu_busy_ms{0.0f};
+std::atomic<float> g_cpu_sim_ms{0.0f};
+std::atomic<float> g_os_queue_ms{0.0f};
 std::atomic<int> g_drs_direction{0};
 std::atomic<uint64_t> g_drs_direction_ms{0};
 std::atomic<bool> g_drs_cpu_skip{false};
 
-// Telemetry, DXGI VRAM monitor, VRAM Guard, Toast notifications, and in-UI GPU profiler state.
+// Telemetry, DXGI VRAM monitor, VRAM Guard, Benchmark Recorder, Toast notifications, and in-UI GPU profiler state.
 std::mutex g_dxgi_mutex;
 IDXGIAdapter3* g_dxgi_adapter = nullptr;
 
@@ -363,7 +383,14 @@ uint64_t g_vram_budget_bytes = 0;
 float g_vram_pct = 0.0f;
 erdlss::VramGuardState g_vram_guard;
 std::atomic<bool> g_vram_guard_ssr_paused{false};
+std::atomic<bool> g_vram_guard_tier2_paused{false};
 std::atomic<uint64_t> g_overlay_last_ms{0};  // updated while the ReShade settings panel is open
+
+std::mutex g_bench_mutex;
+erdlss::BenchmarkRecorder g_bench;
+erdlss::BenchmarkSummary g_bench_run_a;
+erdlss::BenchmarkSummary g_bench_run_b;
+std::atomic<bool> g_bench_running{false};
 
 struct ToastState {
   std::mutex mutex;
@@ -816,10 +843,20 @@ void SetObjectBlur(bool enabled) {
   g_config.object_blur = enabled;
 }
 
+void ApplyFgOptions() {
+  if (!g_fg.loaded()) return;
+  g_fg.SetMenuDetection(g_config.fg_menu_detection);
+  g_fg.SetDynamicResolution(g_config.auto_drs || g_config.render_scale.load() < 0.99f);
+  g_fg.SetDynamicTargetFps(g_config.fg_dynamic_target_fps);
+  g_fg.SetDepthSeparation(g_config.fg_depth_separation);
+  g_fg.SetShowOnlyInterpolated(g_config.fg_show_only_interpolated);
+}
+
 void SetRenderScale(float scale) {
   g_rr_active = false;
   g_config.render_scale = erdlss::NormalizeRenderScale(scale, kMinRenderScale);
   if (g_config.render_scale < 1.0f) g_track_resource_states = true;
+  ApplyFgOptions();
 }
 
 int QueryDisplayRefreshHz() {
@@ -1044,7 +1081,15 @@ void LoadConfig() {
   g_config.hud_opacity = std::clamp(ReadFloat(L"HudOpacity", 0.68f), 0.15f, 0.95f);
   g_config.show_toasts = ReadInt(L"ShowToasts", 1) != 0;
   g_config.vram_guard = ReadInt(L"VramGuard", 0) != 0;
+  g_config.vram_guard_tier2 = ReadInt(L"VramGuardTier2", 0) != 0;
   g_config.vram_guard_pct = std::clamp(ReadInt(L"VramGuardPercent", 92), 80, 98);
+  g_config.fg_menu_detection = ReadInt(L"FgMenuDetection", 1) != 0;
+  g_config.fg_dynamic_target_fps = std::clamp(ReadFloat(L"FgDynamicTargetFps", 0.0f), 0.0f, 360.0f);
+  g_config.fg_depth_separation = std::clamp(ReadFloat(L"FgDepthSeparation", 40.0f), 5.0f, 120.0f);
+  g_config.rr_veg_responsivity = std::clamp(ReadFloat(L"RrVegResponsivity", 0.0f), -1.0f, 0.0f);
+  g_config.compare_mode = std::clamp(ReadInt(L"CompareMode", 0), 0, 2);
+  g_config.benchmark_key = ReadInt(L"BenchmarkKey", 0);
+  g_config.benchmark_duration_sec = std::clamp(ReadInt(L"BenchmarkDuration", 15), 5, 120);
   if (g_config.frame_generation != 0) g_last_fg_mode = g_config.frame_generation;
   for (int slot = 1; slot <= 3; ++slot) RefreshProfileMetadata(slot);
   g_track_resource_states = g_config.render_scale < 1.0f || g_config.auto_drs || g_config.object_blur ||
@@ -1116,7 +1161,15 @@ void SaveConfig() {
   WriteFloat(L"HudOpacity", g_config.hud_opacity);
   WriteInt(L"ShowToasts", g_config.show_toasts);
   WriteInt(L"VramGuard", g_config.vram_guard);
+  WriteInt(L"VramGuardTier2", g_config.vram_guard_tier2);
   WriteInt(L"VramGuardPercent", g_config.vram_guard_pct);
+  WriteInt(L"FgMenuDetection", g_config.fg_menu_detection);
+  WriteFloat(L"FgDynamicTargetFps", g_config.fg_dynamic_target_fps);
+  WriteFloat(L"FgDepthSeparation", g_config.fg_depth_separation);
+  WriteFloat(L"RrVegResponsivity", g_config.rr_veg_responsivity);
+  WriteInt(L"CompareMode", g_config.compare_mode);
+  WriteInt(L"BenchmarkKey", g_config.benchmark_key);
+  WriteInt(L"BenchmarkDuration", g_config.benchmark_duration_sec);
 }
 
 void SaveUserProfileName(int slot, const std::string& name) {
@@ -1405,6 +1458,8 @@ bool EnsureOutput(device* dev, uint32_t width, uint32_t height, format fmt) {
   g_output_width = width;
   g_output_height = height;
   g_output_format = fmt;
+  const uint64_t bpp = (fmt == format::r16g16b16a16_float) ? 8ull : 4ull;
+  g_output_bytes.store(static_cast<uint64_t>(width) * height * bpp, std::memory_order_relaxed);
   return true;
 }
 
@@ -1657,7 +1712,7 @@ void DestroyMask(device* dev) {
   g_mask = {0};
 }
 
-bool EnsureMask(device* dev, uint32_t width, uint32_t height) {
+bool EnsureMask(device* dev, uint32_t width, uint32_t height, bool signed_fmt = false) {
   if (g_mask_failed) return false;
   if (g_mask_pipeline == 0) {
     const pipeline_layout_param params[] = {
@@ -1676,32 +1731,33 @@ bool EnsureMask(device* dev, uint32_t width, uint32_t height) {
       return false;
     }
   }
+  const format want_fmt = signed_fmt ? format::r8_snorm : format::r8_unorm;
   if (g_mask != 0) {
     const resource_desc d = dev->get_resource_desc(g_mask);
-    if (d.texture.width == width && d.texture.height == height) return true;
-    DestroyMask(dev);  // new size: the game recreated its render targets, so cached stencil views are stale too
+    if (d.texture.width == width && d.texture.height == height && d.texture.format == want_fmt) return true;
+    DestroyMask(dev);  // new size or format: recreate mask texture and UAV
   }
-  const resource_desc desc(width, height, 1, 1, format::r8_unorm, 1, memory_heap::default_,
+  const resource_desc desc(width, height, 1, 1, want_fmt, 1, memory_heap::default_,
                            resource_usage::unordered_access | resource_usage::shader_resource);
   if (!dev->create_resource(desc, nullptr, resource_usage::unordered_access, &g_mask) ||
-      !dev->create_resource_view(g_mask, resource_usage::unordered_access, resource_view_desc(format::r8_unorm),
-                                 &g_mask_uav)) {
+      !dev->create_resource_view(g_mask, resource_usage::unordered_access, resource_view_desc(want_fmt), &g_mask_uav)) {
     Log(reshade::log::level::error, "Could not create the vegetation mask texture; mask disabled.");
     DestroyMask(dev);
     g_mask_failed = true;
     return false;
   }
-  dev->set_resource_name(g_mask, "EldenRingDLSS vegetation mask");
+  dev->set_resource_name(g_mask, signed_fmt ? "EldenRingDLSS RR responsivity mask" : "EldenRingDLSS vegetation mask");
   return true;
 }
 
 // Records the mask computation and leaves the mask readable for DLSS. Returns false without a usable stencil.
-bool BuildMask(command_list* cmd_list, resource stencil, uint32_t width, uint32_t height) {
+bool BuildMask(command_list* cmd_list, resource stencil, uint32_t width, uint32_t height, float strength,
+               bool signed_fmt = false) {
   device* const dev = cmd_list->get_device();
   if (stencil == 0) return false;
   const resource_desc sd = dev->get_resource_desc(stencil);
   if (format_to_typeless(sd.texture.format) != format::r8_typeless || sd.texture.width != width ||
-      sd.texture.height != height || !EnsureMask(dev, width, height))
+      sd.texture.height != height || !EnsureMask(dev, width, height, signed_fmt))
     return false;
   resource_view view = {0};
   {
@@ -1717,7 +1773,7 @@ bool BuildMask(command_list* cmd_list, resource stencil, uint32_t width, uint32_
   const struct {
     float strength;
     uint32_t object_class, everything, packed_size;
-  } constants = {g_config.vegetation_mask, kVegetationClass, g_config.mask_everything ? 1u : 0u,
+  } constants = {strength, kVegetationClass, g_config.mask_everything ? 1u : 0u,
                  (width & 0xFFFFu) | ((height & 0xFFFFu) << 16)};
   cmd_list->bind_pipeline(pipeline_stage::all_compute, g_mask_pipeline);
   cmd_list->push_constants(shader_stage::compute, g_mask_layout, 0, 0, 4, &constants);
@@ -2449,6 +2505,47 @@ void CheckDeviceRemoved();
 // Returns true when DLSS replaced the draw. `screen` is CB_AA's g_vScreenPercentage: the share of the targets the
 // scene was rendered into (top-left), below 1 with the engine's dynamic resolution. When `taa_dirty` is true, earlier
 // pre-TAA passes (ResolveWind / MergeWind / ObjectBlurTransform) modified GPU state and it will be restored once.
+// Computes unjittered row-major world-to-view (camera-relative rotation) and view-to-clip matrices for DLSS RR
+// from Elden Ring's column-major cbSceneParam matrices using the closed-form inverse of its perspective projection.
+bool ComputeRrCameraMatrices(const erdlss::FgCamera& cam, float w2v[16], float v2c[16]) {
+  // Game stores column-major for row vectors: row r, col c is cam.proj[c * 4 + r].
+  double p[4][4] = {};
+  double vp[4][4] = {};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      p[r][c] = cam.proj[c * 4 + r];
+      vp[r][c] = cam.view_proj[c * 4 + r];
+    }
+  }
+  const double jx = p[2][0], jy = p[2][1];
+  p[2][0] = p[2][1] = 0.0;
+  if (!(std::fabs(p[0][0]) > 1e-6 && std::fabs(p[1][1]) > 1e-6 && std::fabs(p[3][2]) > 1e-6 &&
+        std::fabs(p[2][3] - 1.0) < 1e-3))
+    return false;
+  // Unjitter view_proj: col0 -= jx * col3, col1 -= jy * col3.
+  for (int r = 0; r < 4; ++r) {
+    vp[r][0] -= jx * vp[r][3];
+    vp[r][1] -= jy * vp[r][3];
+  }
+  // Analytic inverse of perspective matrix with p[0][0]=sx, p[1][1]=sy, p[2][2]=a, p[2][3]=1, p[3][2]=b:
+  const double inv_sx = 1.0 / p[0][0], inv_sy = 1.0 / p[1][1], inv_b = 1.0 / p[3][2], a = p[2][2];
+  double ip[4][4] = {};
+  ip[0][0] = inv_sx;
+  ip[1][1] = inv_sy;
+  ip[2][3] = inv_b;
+  ip[3][2] = 1.0;
+  ip[3][3] = -a * inv_b;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      double s = 0.0;
+      for (int k = 0; k < 4; ++k) s += vp[r][k] * ip[k][c];
+      w2v[r * 4 + c] = static_cast<float>(s);
+      v2c[r * 4 + c] = static_cast<float>(p[r][c]);
+    }
+  }
+  return true;
+}
+
 bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bool taa_dirty) {
   const auto finish = [&](bool replaced) -> bool {
     if (taa_dirty) RestoreTaaState(cmd_list, data);
@@ -2565,9 +2662,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
     if (taa_dirty) RestoreTaaState(cmd_list, data);
     else RestoreState(cmd_list, data);
     if (!created) {
+      g_dlss_vram_bytes.store(0, std::memory_order_relaxed);
       g_config.enabled = false;
       Log(reshade::log::level::error, g_dlss.status() + "; DLSS disabled.");
     } else {
+      g_dlss_vram_bytes.store(g_dlss.vram_bytes(), std::memory_order_relaxed);
       g_dlss_min_scale.store(g_dlss.min_scale(), std::memory_order_relaxed);
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
@@ -2583,21 +2682,30 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
     g_scale_requested = g_frame.load();
     return finish(false);
   }
-  if (game_exposure && !g_dlss.feature_rr()) UploadExposure(cmd_list, scene.exposure);
-  const bool masked = g_config.vegetation_mask > 0.0f &&
-                      BuildMask(cmd_list, BoundResource(cmd_list, shader_stage::pixel, 5) /* g_StencilTex */, width,
-                                height);
+  if (game_exposure) UploadExposure(cmd_list, scene.exposure);
+  const bool want_rr_resp = g_dlss.feature_rr() && g_config.rr_veg_responsivity < -0.01f;
+  const bool want_sr_mask = !g_dlss.feature_rr() && g_config.vegetation_mask > 0.0f;
+  const bool masked =
+      (want_rr_resp || want_sr_mask) &&
+      BuildMask(cmd_list, BoundResource(cmd_list, shader_stage::pixel, 5) /* g_StencilTex */, width, height,
+                want_rr_resp ? g_config.rr_veg_responsivity : g_config.vegetation_mask, want_rr_resp);
 
   erdlss::DlssInputs in;
   in.color = reinterpret_cast<ID3D12Resource*>(color.handle);
   in.depth = reinterpret_cast<ID3D12Resource*>(depth.handle);
   in.motion = reinterpret_cast<ID3D12Resource*>(motion.handle);
   in.output = reinterpret_cast<ID3D12Resource*>(g_output.handle);
-  in.exposure = game_exposure && !g_dlss.feature_rr() ? reinterpret_cast<ID3D12Resource*>(g_exposure.handle) : nullptr;
+  in.exposure = game_exposure ? reinterpret_cast<ID3D12Resource*>(g_exposure.handle) : nullptr;
+  float rr_w2v[16] = {}, rr_v2c[16] = {};
   if (g_dlss.feature_rr()) {
     in.normal_roughness = g_rr_guides.normal_roughness();
     in.diffuse_albedo = g_rr_guides.diffuse_albedo();
     in.specular_albedo = g_rr_guides.specular_albedo();
+    if (want_rr_resp && masked) in.responsivity_mask = reinterpret_cast<ID3D12Resource*>(g_mask.handle);
+    if (ComputeRrCameraMatrices(scene.fg, rr_w2v, rr_v2c)) {
+      in.world_to_view = rr_w2v;
+      in.view_to_clip = rr_v2c;
+    }
   }
   if (g_dlss.feature_rr()) {
     std::lock_guard dump_lock(g_dump_mutex);
@@ -2614,7 +2722,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
       g_rr_dump_name.clear();
     }
   }
-  in.bias_mask = masked ? reinterpret_cast<ID3D12Resource*>(g_mask.handle) : nullptr;
+  in.bias_mask = (want_sr_mask && masked) ? reinterpret_cast<ID3D12Resource*>(g_mask.handle) : nullptr;
   in.width = in_width;
   in.height = in_height;
   // Projection offset in render pixels with x right and y down (the viewport maps NDC onto the render size).
@@ -2644,18 +2752,23 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2], bo
   rr_evaluation.Complete(g_dlss.feature_rr());
 
   resource copy_src = g_output;
+  bool rcas_wrote_direct = false;
   if (g_config.rcas_sharpen && g_config.rcas_strength > 0.005f) {
     auto* const native_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
     if (g_rcas.ready() || g_rcas.Init(native_dev, &g_shared_srv_ring)) {
       auto* const out_res = reinterpret_cast<ID3D12Resource*>(g_output.handle);
+      auto* const tgt_res = reinterpret_cast<ID3D12Resource*>(target.handle);
       const float exp_val = (scene.exposure > 0.01f && scene.exposure < 1000.0f) ? scene.exposure : 1.0f;
-      if (ID3D12Resource* const sharp = g_rcas.Run(native, out_res, width, height, out_res->GetDesc().Format,
-                                                   g_config.rcas_strength, exp_val, g_frame.load())) {
+      if (ID3D12Resource* const sharp =
+              g_rcas.RunDirect(native, out_res, tgt_res, D3D12_RESOURCE_STATE_RENDER_TARGET, width, height,
+                               out_res->GetDesc().Format, g_config.rcas_strength, exp_val, g_frame.load(),
+                               &rcas_wrote_direct)) {
         copy_src = resource{reinterpret_cast<uint64_t>(sharp)};
       }
     }
   }
-  CopyResourceBatched(cmd_list, copy_src, resource_usage::unordered_access, target, resource_usage::render_target);
+  if (!rcas_wrote_direct)
+    CopyResourceBatched(cmd_list, copy_src, resource_usage::unordered_access, target, resource_usage::render_target);
   data.dlss_applied = true;
   // Upscaled: the passes after the TAA have to follow to full size (before the engine applies the scale, the frame is
   // already full size). The render scale is only held while DLSS keeps upscaling.
@@ -2943,6 +3056,7 @@ void StartFrameGeneration(ID3D12Device* device) {
   g_fg.SetMode(g_config.frame_generation);
   g_fg.SetReflex(g_config.reflex);
   g_fg.SetFpsLimit(static_cast<uint32_t>(std::max(0, g_config.reflex_fps_cap)));
+  ApplyFgOptions();
 }
 
 void OnInitDevice(device* dev) {
@@ -5242,7 +5356,9 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
       if (g_config.npc_motion && g_skin.ready() &&
           StreamSkinDraw(cmd_list, *data, index_count, instance_count, first_index, vertex_offset, first_instance))
         return true;  // drawn by the stream-output copy of the game's pipeline, after the previous pose
-    } else if (g_config.wind_motion && (g_config.wind_mode == 0 || g_config.wind_trees) &&
+    } else if (g_config.wind_motion &&
+               (g_config.wind_mode == 0 ||
+                (g_config.wind_trees && !g_vram_guard_tier2_paused.load(std::memory_order_relaxed))) &&
                StreamWindDraw(cmd_list, *data, index_count, instance_count, first_index, vertex_offset,
                               first_instance)) {
       return true;  // drawn by the stream-output copy of the game's pipeline
@@ -6670,6 +6786,55 @@ void CheckDeviceRemoved() {
   std::ofstream(dir / L"dred.txt", std::ios::app) << "== frame " << g_frame.load() << "\n" << report;
 }
 
+void StartBenchmarkNow(uint64_t now_ms) {
+  const bool dlss_on = g_config.enabled.load();
+  const bool rr_on = RrProcessingActive();
+  const float scale = g_config.render_scale.load();
+  const bool fg_on = g_fg.loaded() && g_fg.generating();
+  const uint32_t fg_mult = fg_on ? std::max<uint32_t>(2, g_fg.presented_multiplier()) : 1u;
+  char lbl[64];
+  const char* mode = !dlss_on ? "TAA" : rr_on ? "RR" : (scale >= 0.99f ? "DLAA" : "DLSS");
+  if (dlss_on && scale < 0.99f)
+    std::snprintf(lbl, sizeof(lbl), "%s %d%%%s", mode, static_cast<int>(std::lround(scale * 100.0f)),
+                  fg_on ? (" FG" + std::to_string(fg_mult) + "x").c_str() : "");
+  else
+    std::snprintf(lbl, sizeof(lbl), "%s%s", mode, fg_on ? (" FG" + std::to_string(fg_mult) + "x").c_str() : "");
+  const uint32_t dur = static_cast<uint32_t>(std::clamp(g_config.benchmark_duration_sec, 5, 120));
+  {
+    std::lock_guard lock(g_bench_mutex);
+    g_bench.Start(dur, now_ms, lbl);
+  }
+  g_bench_running.store(true, std::memory_order_relaxed);
+  ShowToast("Benchmark started (" + std::to_string(dur) + "s): " + std::string(lbl));
+}
+
+bool ExportBenchmarkCsv(std::string* out_rel) {
+  std::string csv;
+  {
+    std::lock_guard lock(g_bench_mutex);
+    if (g_bench.samples.empty()) return false;
+    csv = g_bench.FormatCsv();
+  }
+  SYSTEMTIME st = {};
+  GetLocalTime(&st);
+  wchar_t fname[64];
+  std::swprintf(fname, 64, L"bench_%04u%02u%02u_%02u%02u%02u.csv", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                st.wSecond);
+  const fs::path dir = g_addon_dir / L"shots";
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  std::ofstream out(dir / fname, std::ios::binary);
+  if (!out) return false;
+  out.write(csv.data(), static_cast<std::streamsize>(csv.size()));
+  if (out_rel != nullptr) {
+    char narrow[64];
+    std::snprintf(narrow, sizeof(narrow), "shots/bench_%04u%02u%02u_%02u%02u%02u.csv", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    *out_rel = narrow;
+  }
+  return true;
+}
+
 void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
   const uint64_t frame = ++g_frame;
   if (g_profiler.armed()) {
@@ -6699,11 +6864,44 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   // Lightweight telemetry & DXGI VRAM monitor:
   // Frame-time push is 3 instructions; stats recompute (250 ms) and DXGI VRAM query (500 ms) only run when needed.
   const uint64_t now_ms = GetTickCount64();
+  const bool bench_active = g_bench_running.load(std::memory_order_relaxed);
   const bool overlay_recent = now_ms < g_overlay_last_ms.load(std::memory_order_relaxed) + 1500;
-  const bool need_telemetry = g_config.show_hud || overlay_recent || g_config.auto_drs;
-  const bool need_vram = g_config.show_hud || overlay_recent || g_config.vram_guard;
+  const bool need_telemetry = g_config.show_hud || overlay_recent || g_config.auto_drs || bench_active;
+  const bool need_vram = g_config.show_hud || overlay_recent || g_config.vram_guard || bench_active;
   static uint64_t last_stats_ms = 0;
   static uint64_t last_vram_ms = 0;
+  if (dt_ms > 0.0f && bench_active) {
+    const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
+    const float gpu_ms = g_gpu_busy_ms.load(std::memory_order_relaxed);
+    const float sc_now = g_config.render_scale.load(std::memory_order_relaxed);
+    const bool fg_on = g_fg.loaded() && g_fg.generating();
+    const uint32_t fg_mult = fg_on ? std::max<uint32_t>(2, g_fg.presented_multiplier()) : 1u;
+    float vram_mb = 0.0f;
+    {
+      std::lock_guard tlock(g_telemetry_mutex);
+      vram_mb = static_cast<float>(static_cast<double>(g_vram_usage_bytes) / 1048576.0);
+    }
+    bool done = false;
+    erdlss::BenchmarkSummary completed;
+    {
+      std::lock_guard block(g_bench_mutex);
+      if (g_bench.RecordFrame(dt_ms, pc_lat, gpu_ms, sc_now, vram_mb, fg_mult, now_ms)) {
+        done = true;
+        completed = g_bench.last;
+        if (!g_bench_run_a.valid)
+          g_bench_run_a = completed;
+        else
+          g_bench_run_b = completed;
+      }
+    }
+    if (done) {
+      g_bench_running.store(false, std::memory_order_relaxed);
+      char tbuf[128];
+      std::snprintf(tbuf, sizeof(tbuf), "Bench done (%s): %.1f FPS | 1%%: %.0f | 0.1%%: %.0f",
+                    completed.label.c_str(), completed.avg_disp_fps, completed.low1_fps, completed.low01_fps);
+      ShowToast(tbuf);
+    }
+  }
   if (dt_ms > 0.0f && need_telemetry) {
     float avg_fps_now = 0.0f;
     bool recomputed = false;
@@ -6722,7 +6920,8 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
       const bool in_scene = last_scene != 0 && frame <= last_scene + 30;
       const float cur = g_config.render_scale.load();
       const float floor_s = std::max(g_config.auto_drs_min, g_dlss_min_scale.load(std::memory_order_relaxed));
-      const float ceil_s = std::clamp(g_config.auto_drs_max, floor_s, 0.95f);
+      float ceil_s = std::clamp(g_config.auto_drs_max, floor_s, 0.95f);
+      if (g_vram_guard_tier2_paused.load(std::memory_order_relaxed)) ceil_s = std::min(ceil_s, std::max(floor_s, 0.67f));
       const float gpu_ms = g_gpu_busy_ms.load(std::memory_order_relaxed);
       const float next = g_auto_drs.Update(in_scene, avg_fps_now, static_cast<float>(g_config.auto_drs_target_fps),
                                            cur, floor_s, ceil_s, now_ms, gpu_ms);
@@ -6734,21 +6933,35 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
       }
     }
   }
-  const bool need_latency = g_config.show_hud || overlay_recent || g_config.auto_drs;
+  const bool need_latency = g_config.show_hud || overlay_recent || g_config.auto_drs || bench_active;
   if ((need_vram || need_latency) && now_ms >= last_vram_ms + 500) {
     last_vram_ms = now_ms;
+    {
+      const HWND fg_wnd = GetForegroundWindow();
+      DWORD fg_pid = 0;
+      if (fg_wnd != nullptr) GetWindowThreadProcessId(fg_wnd, &fg_pid);
+      g_window_focused.store(fg_pid == GetCurrentProcessId(), std::memory_order_relaxed);
+    }
     if (need_latency) {
       float lat = 0.0f;
       float gpu_ms = 0.0f;
+      float cpu_sim = 0.0f;
+      float os_q = 0.0f;
       if (g_fg.loaded()) {
         lat = g_fg.pc_latency_ms();
         gpu_ms = g_fg.gpu_busy_ms();
+        cpu_sim = g_fg.cpu_sim_ms();
+        os_q = g_fg.os_queue_ms();
       } else if (g_nvidia_ready && (g_config.reflex != 0 || g_config.reflex_fps_cap != 0)) {
         lat = g_reflex.QueryPcLatencyMs();
         gpu_ms = g_reflex.gpu_busy_ms();
+        cpu_sim = g_reflex.cpu_sim_ms();
+        os_q = g_reflex.os_queue_ms();
       }
       g_pc_latency_ms.store(lat, std::memory_order_relaxed);
       g_gpu_busy_ms.store(gpu_ms, std::memory_order_relaxed);
+      g_cpu_sim_ms.store(cpu_sim, std::memory_order_relaxed);
+      g_os_queue_ms.store(os_q, std::memory_order_relaxed);
     }
     if (need_vram) {
       DXGI_QUERY_VIDEO_MEMORY_INFO mem_info = {};
@@ -6765,12 +6978,15 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
                               ? 100.0f * static_cast<float>(mem_info.CurrentUsage) / static_cast<float>(mem_info.Budget)
                               : 0.0f;
         int guard_delta = 0;
+        int tier2_delta = 0;
         {
           std::lock_guard lock(g_telemetry_mutex);
           g_vram_usage_bytes = mem_info.CurrentUsage;
           g_vram_budget_bytes = mem_info.Budget;
           g_vram_pct = pct;
           guard_delta = g_vram_guard.Update(g_config.vram_guard, pct, g_config.vram_guard_pct, now_ms);
+          tier2_delta = g_vram_guard.UpdateTier2(g_config.vram_guard && g_config.vram_guard_tier2, pct,
+                                                 g_config.vram_guard_pct, now_ms);
         }
         if (guard_delta != 0) {
           g_vram_guard_ssr_paused.store(guard_delta > 0, std::memory_order_relaxed);
@@ -6782,28 +6998,60 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
             ShowToast("VRAM Guard: Water Reflections resumed");
           }
         }
+        if (tier2_delta != 0) {
+          g_vram_guard_tier2_paused.store(tier2_delta > 0, std::memory_order_relaxed);
+          if (tier2_delta > 0) {
+            Log(reshade::log::level::info, "VRAM Guard Tier 2: critical VRAM usage, pausing Tree Wind & capping Auto-DRS.");
+            ShowToast("VRAM Guard T2: Tree Wind paused & DRS capped");
+          } else {
+            Log(reshade::log::level::info, "VRAM Guard Tier 2: VRAM recovered, resuming Tree Wind & Auto-DRS.");
+            ShowToast("VRAM Guard T2: Recovered");
+          }
+        }
       }
     }
-  } else if (!g_config.vram_guard && g_vram_guard_ssr_paused.load(std::memory_order_relaxed)) {
+  } else if ((!g_config.vram_guard && g_vram_guard_ssr_paused.load(std::memory_order_relaxed)) ||
+             ((!g_config.vram_guard || !g_config.vram_guard_tier2) &&
+              g_vram_guard_tier2_paused.load(std::memory_order_relaxed))) {
     std::lock_guard lock(g_telemetry_mutex);
-    g_vram_guard.Update(false, 0.0f, g_config.vram_guard_pct, now_ms);
-    g_vram_guard_ssr_paused.store(false, std::memory_order_relaxed);
+    if (!g_config.vram_guard) {
+      g_vram_guard.Update(false, 0.0f, g_config.vram_guard_pct, now_ms);
+      g_vram_guard_ssr_paused.store(false, std::memory_order_relaxed);
+    }
+    if (!g_config.vram_guard || !g_config.vram_guard_tier2) {
+      g_vram_guard.UpdateTier2(false, 0.0f, g_config.vram_guard_pct, now_ms);
+      g_vram_guard_tier2_paused.store(false, std::memory_order_relaxed);
+    }
   }
 
   // Hotkeys (ignored while Alt, Ctrl or Shift is held so Alt+F9 NVIDIA App recording etc. never collide).
   const bool modifier =
       ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
-  // Hold-to-Compare: temporarily shows native Game TAA while held, restores DLSS on release without touching .ini.
+  // Multi-Mode Hold-to-Compare: temporarily bypasses DLSS, RCAS, or Wind+NPC MV while held, restoring on release.
   {
     const int ck = g_config.compare_hold_key;
     const bool held = !modifier && ck > 0 && ck < 256 && ((GetAsyncKeyState(ck) & 0x8000) != 0);
     if (held && !g_compare_active.load(std::memory_order_relaxed)) {
+      g_compare_active_mode = std::clamp(g_config.compare_mode, 0, 2);
       g_compare_prev_enabled = g_config.enabled.load();
+      g_compare_prev_rcas = g_config.rcas_sharpen;
+      g_compare_prev_wind = g_config.wind_motion;
+      g_compare_prev_npc = g_config.npc_motion;
       g_compare_active.store(true, std::memory_order_relaxed);
-      if (g_compare_prev_enabled) SetDlssEnabled(false);
+      if (g_compare_active_mode == 0 && g_compare_prev_enabled) SetDlssEnabled(false);
+      else if (g_compare_active_mode == 1) g_config.rcas_sharpen = false;
+      else if (g_compare_active_mode == 2) {
+        g_config.wind_motion = false;
+        g_config.npc_motion = false;
+      }
     } else if (!held && g_compare_active.load(std::memory_order_relaxed)) {
       g_compare_active.store(false, std::memory_order_relaxed);
-      if (g_compare_prev_enabled) SetDlssEnabled(true);
+      if (g_compare_active_mode == 0 && g_compare_prev_enabled) SetDlssEnabled(true);
+      else if (g_compare_active_mode == 1) g_config.rcas_sharpen = g_compare_prev_rcas;
+      else if (g_compare_active_mode == 2) {
+        g_config.wind_motion = g_compare_prev_wind;
+        g_config.npc_motion = g_compare_prev_npc;
+      }
     }
   }
   if (!modifier) {
@@ -6885,6 +7133,18 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     if (KeyPressed(g_config.screenshot_key) && g_png_shot_pending.load(std::memory_order_relaxed) == 0) {
       g_png_shot_pending.store(2, std::memory_order_relaxed);
     }
+    if (KeyPressed(g_config.benchmark_key)) {
+      if (g_bench_running.load(std::memory_order_relaxed)) {
+        {
+          std::lock_guard block(g_bench_mutex);
+          g_bench.Cancel();
+        }
+        g_bench_running.store(false, std::memory_order_relaxed);
+        ShowToast("Benchmark cancelled");
+      } else {
+        StartBenchmarkNow(now_ms);
+      }
+    }
   }
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
@@ -6892,6 +7152,7 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     queue->wait_idle();
     std::lock_guard lock(g_dlss_mutex);
     g_dlss.ReleaseFeature();
+    g_dlss_vram_bytes.store(0, std::memory_order_relaxed);
   }
   LearnListKinds();
   ApplyRenderScale();
@@ -7749,8 +8010,42 @@ void DrawVramBar(uint64_t used_bytes, uint64_t budget_bytes, float pct, float wi
   ImGui::PopStyleColor();
 }
 
-// Always-on lightweight ReShade overlay callback for the floating Mini Performance HUD, Hold-to-Compare pill, and Toasts.
-// Fast-exits immediately with zero ImGui work whenever idle, and suppresses overlays for 1 clean PNG screenshot frame.
+// Color-coded frame-time pacing graph (green <= 1.35x avg, amber <= 2.0x avg, red > 2.0x spike) with target line.
+void DrawFrameTimeGraph(const float* samples, size_t n, float avg_ms, float max_ms, float target_ms, float height) {
+  if (samples == nullptr || n < 2) return;
+  const float avail_w = ImGui::GetContentRegionAvail().x;
+  const float w = std::max(80.0f, avail_w);
+  const ImVec2 p0 = ImGui::GetCursorScreenPos();
+  const ImVec2 p1(p0.x + w, p0.y + height);
+  ImDrawList* const dl = ImGui::GetWindowDrawList();
+  dl->AddRectFilled(p0, p1, IM_COL32(18, 22, 28, 210), 3.0f);
+  const float ceiling = std::max(16.7f, max_ms);
+  const float base_avg = std::max(2.0f, avg_ms);
+  const float inner_w = w - 2.0f;
+  const float inner_h = height - 2.0f;
+  const float bar_w = inner_w / static_cast<float>(n);
+  const float step = std::max(1.0f, bar_w);
+  for (size_t i = 0; i < n; ++i) {
+    const float ms = samples[i];
+    const float frac = std::clamp(ms / ceiling, 0.02f, 1.0f);
+    const float x0 = p0.x + 1.0f + static_cast<float>(i) * bar_w;
+    const float x1 = std::min(p1.x - 1.0f, x0 + std::max(1.0f, step - (bar_w >= 3.0f ? 0.5f : 0.0f)));
+    const float y0 = p1.y - 1.0f - frac * inner_h;
+    const ImU32 col = (ms > base_avg * 2.0f && ms > 22.0f) ? IM_COL32(236, 74, 70, 245)
+                    : (ms > base_avg * 1.35f)              ? IM_COL32(242, 184, 56, 235)
+                                                           : IM_COL32(72, 214, 128, 220);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, p1.y - 1.0f), col);
+  }
+  if (target_ms > 0.5f && target_ms < ceiling) {
+    const float ty = p1.y - 1.0f - (target_ms / ceiling) * inner_h;
+    dl->AddLine(ImVec2(p0.x + 1.0f, ty), ImVec2(p1.x - 1.0f, ty), IM_COL32(95, 200, 245, 135), 1.0f);
+  }
+  dl->AddRect(p0, p1, IM_COL32(70, 82, 98, 160), 3.0f);
+  ImGui::Dummy(ImVec2(w, height));
+}
+
+// Always-on lightweight ReShade overlay callback for the floating Mini Performance HUD, Hold-to-Compare pill,
+// live Benchmark countdown pill, and Toasts. Fast-exits immediately with zero ImGui work whenever idle.
 void OnReshadeOverlay(effect_runtime*) {
   const int shot_state = g_png_shot_pending.load(std::memory_order_relaxed);
   if (shot_state > 0) {
@@ -7761,13 +8056,14 @@ void OnReshadeOverlay(effect_runtime*) {
   const uint64_t now_ms = GetTickCount64();
   const bool toast_visible = now_ms < g_toast_until_ms.load(std::memory_order_relaxed);
   const bool compare_on = g_compare_active.load(std::memory_order_relaxed);
+  const bool bench_on = g_bench_running.load(std::memory_order_relaxed);
   bool show_hud = g_config.show_hud;
   if (show_hud && g_config.hud_auto_hide) {
     const uint64_t cur_frame = g_frame.load(std::memory_order_relaxed);
     const uint64_t last_scene = g_last_scene_frame.load(std::memory_order_relaxed);
     if (last_scene == 0 || cur_frame > last_scene + 30) show_hud = false;
   }
-  if (!show_hud && !toast_visible && !compare_on) return;
+  if (!show_hud && !toast_visible && !compare_on && !bench_on) return;
 
   const ImVec2 display = ImGui::GetIO().DisplaySize;
   if (display.x <= 0.0f || display.y <= 0.0f) return;
@@ -7851,8 +8147,16 @@ void OnReshadeOverlay(effect_runtime*) {
       const bool drs_recent = g_config.auto_drs && now_ms < g_drs_direction_ms.load(std::memory_order_relaxed) + 2000;
       const int drs_dir = drs_recent ? g_drs_direction.load(std::memory_order_relaxed) : 0;
       const char* drs_arrow = drs_dir > 0 ? "^" : drs_dir < 0 ? "v" : "";
+      const bool unfocused = !g_window_focused.load(std::memory_order_relaxed);
+      const float target_ms = g_config.reflex_fps_cap > 0
+                                  ? 1000.0f / static_cast<float>(g_config.reflex_fps_cap)
+                                  : (g_config.auto_drs ? 1000.0f / static_cast<float>(g_config.auto_drs_target_fps) : 16.67f);
 
       if (g_config.hud_compact) {
+        if (unfocused) {
+          ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "[BG]");
+          ImGui::SameLine();
+        }
         if (fg_active)
           ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS (FG %ux)",
                              avg_fps * static_cast<float>(fg_mult), fg_mult);
@@ -7885,6 +8189,10 @@ void OnReshadeOverlay(effect_runtime*) {
         }
       } else {
         if (hud_draggable) ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "[Drag HUD]");
+        if (unfocused) {
+          ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "[BG]");
+          ImGui::SameLine();
+        }
         if (fg_active) {
           const float disp_fps = avg_fps * static_cast<float>(fg_mult);
           ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "%.0f FPS", disp_fps);
@@ -7938,11 +8246,12 @@ void OnReshadeOverlay(effect_runtime*) {
         }
 
         if (g_config.hud_show_vram && vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, -1.0f);
-        if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
+        if (g_vram_guard_tier2_paused.load(std::memory_order_relaxed))
+          ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.36f, 1.0f), "VRAM Guard T2: SSR + Tree Wind paused");
+        else if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
           ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "VRAM Guard: Water SSR paused");
         if (g_config.hud_graph && graph_n > 2)
-          ImGui::PlotLines("##ft_hud", graph, static_cast<int>(graph_n), 0, nullptr, 0.0f, max_ms,
-                           ImVec2(-1.0f, 34.0f * hud_scale));
+          DrawFrameTimeGraph(graph, graph_n, avg_ms, max_ms, target_ms, 34.0f * hud_scale);
       }
       if (scaled_font) ImGui::PopFont();
     }
@@ -7951,13 +8260,39 @@ void OnReshadeOverlay(effect_runtime*) {
   }
 
   if (compare_on) {
+    static const char* const kCompareLabels[] = {
+        "COMPARE: Native Game TAA (release key to restore DLSS)",
+        "COMPARE: RCAS Sharpening OFF (release key to restore)",
+        "COMPARE: Wind + NPC Motion Vectors OFF (release key to restore)",
+    };
+    const int cm = std::clamp(g_compare_active_mode, 0, 2);
     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, 26.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.86f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 7.0f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.35f, 1.0f));
     if (ImGui::Begin("##EldenRingDLSS_Compare", nullptr, kOverlayFlags))
-      ImGui::TextUnformatted("COMPARE: Native Game TAA (release key to restore DLSS)");
+      ImGui::TextUnformatted(kCompareLabels[cm]);
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+  } else if (bench_on) {
+    float rem = 0.0f;
+    size_t n_frames = 0;
+    std::string blabel;
+    {
+      std::lock_guard block(g_bench_mutex);
+      rem = g_bench.RemainingSec(now_ms);
+      n_frames = g_bench.samples.size();
+      blabel = g_bench.label;
+    }
+    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, 26.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.86f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 7.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 1.0f, 1.0f));
+    if (ImGui::Begin("##EldenRingDLSS_BenchPill", nullptr, kOverlayFlags))
+      ImGui::Text("BENCHMARK [%s]: %.1fs left (%zu frames)", blabel.c_str(), rem, n_frames);
     ImGui::End();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
@@ -8026,10 +8361,36 @@ void FrameGenerationOverlay() {
                         HotkeyLabel(g_config.fg_toggle_key).c_str());
   if (loaded) {
     if (g_fg.generating())
-      ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "  %s (presenting %ux)", g_fg.status().c_str(),
-                         std::max<uint32_t>(2, g_fg.presented_multiplier()));
+      ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "  %s (presenting %ux%s)", g_fg.status().c_str(),
+                         std::max<uint32_t>(2, g_fg.presented_multiplier()),
+                         g_fg.vsync_supported() ? ", VRR/VSync ok" : "");
     else
       ImGui::TextDisabled("  %s", g_fg.status().c_str());
+    ImGui::Indent();
+    if (ImGui::Checkbox("Fullscreen menu detection (Streamline)", &g_config.fg_menu_detection)) {
+      ApplyFgOptions();
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Uses NVIDIA Streamline's official eEnableFullscreenMenuDetection flag to suppress frame "
+                          "interpolation artifacts on static menus, map, and inventory screens.");
+    if (ImGui::SliderFloat("FG depth separation", &g_config.fg_depth_separation, 5.0f, 120.0f, "%.0f")) {
+      ApplyFgOptions();
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Streamline minRelativeLinearDepthObjectSeparation (default 40). Lower values tighten "
+                          "disocclusion separation around character/weapon edges; raise if distant foliage ghosts.");
+    if (g_config.frame_generation == -1) {
+      int dyn_target = static_cast<int>(std::lround(g_config.fg_dynamic_target_fps));
+      const char* dyn_fmt = dyn_target == 0 ? "Display refresh rate" : "%d FPS";
+      if (ImGui::SliderInt("Dynamic MFG target FPS", &dyn_target, 0, 360, dyn_fmt)) {
+        if (dyn_target > 0 && dyn_target < 60) dyn_target = 60;
+        g_config.fg_dynamic_target_fps = static_cast<float>(dyn_target);
+        ApplyFgOptions();
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Target displayed frame rate for RTX 50 Dynamic Multi-Frame Generation (0 = monitor Hz).");
+    }
+    ImGui::Unindent();
   } else if (g_config.frame_generation != 0) {
     ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f), "  %s",
                        g_fg.status() == "off" ? "takes effect at the next start of the game"
@@ -8120,6 +8481,101 @@ void OnOverlay(effect_runtime*) {
       ImGui::TextDisabled("| %.1f FPS (1%%: %.0f)", avg_fps, low1_fps);
   }
   if (vram_budget > 0) DrawVramBar(vram_used, vram_budget, vram_pct, -1.0f);
+
+  // --- Quick-Action Utility Bar ---
+  {
+    const bool bench_running_now = g_bench_running.load(std::memory_order_relaxed);
+    if (ImGui::SmallButton("Clean PNG")) {
+      if (g_png_shot_pending.load(std::memory_order_relaxed) == 0)
+        g_png_shot_pending.store(2, std::memory_order_relaxed);
+    }
+    ImGui::SetItemTooltip("Saves a clean PNG screenshot without the mod HUD into mod/EldenRingDLSS/shots/.");
+    ImGui::SameLine();
+    char bench_btn[32];
+    std::snprintf(bench_btn, sizeof(bench_btn), bench_running_now ? "Stop Bench##qa" : "Bench %ds##qa",
+                  std::clamp(g_config.benchmark_duration_sec, 5, 120));
+    if (bench_running_now) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.25f, 0.22f, 1.0f));
+    if (ImGui::SmallButton(bench_btn)) {
+      if (bench_running_now) {
+        {
+          std::lock_guard block(g_bench_mutex);
+          g_bench.Cancel();
+        }
+        g_bench_running.store(false, std::memory_order_relaxed);
+        ShowToast("Benchmark cancelled");
+      } else {
+        StartBenchmarkNow(GetTickCount64());
+      }
+    }
+    if (bench_running_now) ImGui::PopStyleColor();
+    ImGui::SetItemTooltip("Starts or cancels a timed benchmark capture (results & A/B compare under Telemetry).");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reload .ini")) {
+      LoadConfig();
+      ApplyReflexSettings();
+      ApplyFgOptions();
+      ShowToast("Reloaded EldenRingDLSS.ini");
+    }
+    ImGui::SetItemTooltip("Re-reads EldenRingDLSS.ini live without restarting the game.");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Open Folder")) {
+      ShellExecuteW(nullptr, L"open", g_addon_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    ImGui::SetItemTooltip("Opens mod/EldenRingDLSS in Windows Explorer (config, shots, CSV benchmarks).");
+  }
+
+  // --- Smart Configuration Advisor Banner ---
+  {
+    const bool adv_double_sharp = g_config.rcas_sharpen && g_config.game_sharpening;
+    const bool adv_over_mip = dlss_on && scale < 0.99f && g_config.mip_bias < -1.25f;
+    const bool adv_vrr_uncapped =
+        g_config.frame_generation >= 2 && g_config.reflex_fps_cap == 0 && g_display_refresh_hz >= 100;
+    const bool adv_remote = g_config.remote_control;
+    if (adv_double_sharp || adv_over_mip || adv_vrr_uncapped || adv_remote) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.82f, 0.32f, 1.0f));
+      if (adv_double_sharp) {
+        ImGui::TextUnformatted("Advisor: RCAS + Game Sharpening are both ON (double-sharpening halos).");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Fix##adv_sharp")) {
+          g_config.game_sharpening = false;
+          SaveConfig();
+          ShowToast("Disabled Game Sharpening (RCAS kept)");
+        }
+      }
+      if (adv_vrr_uncapped) {
+        const int rec_cap = erdlss::ComputeVrrBaseFpsCap(g_display_refresh_hz, g_config.frame_generation);
+        ImGui::Text("Advisor: FG %dx uncapped on %d Hz display (recommend %d base FPS VRR cap).",
+                    g_config.frame_generation, g_display_refresh_hz, rec_cap);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Apply Cap##adv_vrr")) {
+          g_config.reflex_fps_cap = rec_cap;
+          ApplyReflexSettings();
+          SaveConfig();
+          ShowToast("Applied VRR Reflex Cap: " + std::to_string(rec_cap) + " base FPS");
+        }
+      }
+      if (adv_over_mip) {
+        ImGui::Text("Advisor: Base MipBias %+.2f is very negative while upscaling (foliage shimmer).",
+                    g_config.mip_bias);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset -1.00##adv_mip")) {
+          g_config.mip_bias = -1.0f;
+          SaveConfig();
+          ShowToast("MipBias reset to -1.00 (takes effect on restart)");
+        }
+      }
+      if (adv_remote) {
+        ImGui::TextUnformatted("Advisor: RemoteControl polling is enabled (dev option).");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Disable##adv_rem")) {
+          g_config.remote_control = false;
+          SaveConfig();
+          ShowToast("RemoteControl disabled");
+        }
+      }
+      ImGui::PopStyleColor();
+    }
+  }
 
   // --- 1-Click Profile Presets ---
   ImGui::SeparatorText("Quick Presets");
@@ -8263,6 +8719,11 @@ void OnOverlay(effect_runtime*) {
         g_rt_far = rt_far;
         SaveConfig();
       }
+      if (ImGui::SliderFloat("RR grass stability mask (Preset F)", &g_config.rr_veg_responsivity, -1.0f, 0.0f, "%.2f")) {
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Feeds DLSS-RR's signed R8_SNORM pInResponsivityMask on vegetation (Preset F). Negative "
+                            "values (-0.25 to -0.60) reduce shimmering on swaying grass; 0.00 disables the mask.");
       ImGui::Unindent();
     } else if (g_config.enabled && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
       ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "  recommended: the game's ray tracing is on");
@@ -8345,6 +8806,7 @@ void OnOverlay(effect_runtime*) {
         SetRenderScale(g_manual_render_scale);
         ShowToast("Auto-DRS: OFF");
       }
+      ApplyFgOptions();
       SaveConfig();
     }
     ImGui::SetItemTooltip("Automatically scales render resolution smoothly between Min and Max to hold your target "
@@ -8401,6 +8863,12 @@ void OnOverlay(effect_runtime*) {
       ImGui::Indent();
       if (ImGui::SliderFloat("RCAS strength", &g_config.rcas_strength, 0.0f, 1.0f, "%.2f")) SaveConfig();
       ImGui::SetItemTooltip("0.35 - 0.55 is the sweet spot for 1440p/4K without over-sharpening foliage.");
+      if (g_rcas.ready()) {
+        if (g_rcas.last_was_direct())
+          ImGui::TextDisabled("  Path: zero-copy direct-to-target (0.0 MB VRAM)");
+        else if (g_rcas.bytes() > 0)
+          ImGui::TextDisabled("  Path: buffered (%.1f MB VRAM)", static_cast<double>(g_rcas.bytes()) / 1048576.0);
+      }
       if (g_config.game_sharpening)
         ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
                            "Tip: disable Game sharpening below to avoid double-sharpening halos.");
@@ -8501,10 +8969,16 @@ void OnOverlay(effect_runtime*) {
                           g_display_refresh_hz, fg_div > 1 ? " with Frame Generation" : "");
     const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
     const float gpu_busy = g_gpu_busy_ms.load(std::memory_order_relaxed);
+    const float cpu_sim = g_cpu_sim_ms.load(std::memory_order_relaxed);
+    const float os_q = g_os_queue_ms.load(std::memory_order_relaxed);
     const int bn = erdlss::ClassifyBottleneck(avg_ms, gpu_busy);
     if (pc_lat > 0.0f || gpu_busy > 0.0f) {
       ImGui::TextDisabled("  Live PC latency: %.1f ms | GPU busy: %.1f ms%s", pc_lat, gpu_busy,
                           bn == 1 ? "  [GPU-bound]" : bn == 2 ? "  [CPU-bound]" : bn == 3 ? "  [Balanced]" : "");
+      if (cpu_sim > 0.05f || os_q > 0.05f) {
+        ImGui::TextDisabled("  Pipeline: CPU Sim %.1f ms | OS Queue %.1f ms | GPU Render %.1f ms", cpu_sim, os_q,
+                            gpu_busy);
+      }
     }
   }
 
@@ -8600,10 +9074,20 @@ void OnOverlay(effect_runtime*) {
     if (HotkeyCombo("Cycle Render Scale (100/71/67/58%)", &g_config.scale_cycle_key)) SaveConfig();
     if (HotkeyCombo("Toggle RCAS Sharpening", &g_config.rcas_toggle_key)) SaveConfig();
     if (HotkeyCombo("Cycle Saved Custom Profiles", &g_config.profile_cycle_key)) SaveConfig();
-    if (HotkeyCombo("Hold-to-Compare (Native TAA)", &g_config.compare_hold_key)) SaveConfig();
-    ImGui::SetItemTooltip("Hold this key to preview native Game TAA; release to restore DLSS immediately.");
+    if (HotkeyCombo("Hold-to-Compare key", &g_config.compare_hold_key)) SaveConfig();
+    ImGui::SetItemTooltip("Hold this key to temporarily bypass the selected feature below; release to restore.");
+    {
+      static const char* const kCompareModes[] = {"Native Game TAA", "RCAS Sharpening OFF", "Wind + NPC Motion Vectors OFF"};
+      int cm = std::clamp(g_config.compare_mode, 0, 2);
+      if (ImGui::Combo("Hold-to-Compare target", &cm, kCompareModes, 3)) {
+        g_config.compare_mode = cm;
+        SaveConfig();
+      }
+    }
     if (HotkeyCombo("Clean PNG Screenshot (no HUD)", &g_config.screenshot_key)) SaveConfig();
     ImGui::SetItemTooltip("Saves a clean PNG screenshot without the mod HUD into mod/EldenRingDLSS/shots/.");
+    if (HotkeyCombo("Start / Cancel Benchmark", &g_config.benchmark_key)) SaveConfig();
+    ImGui::SetItemTooltip("Starts or cancels a timed benchmark run (see Telemetry & GPU Profiler).");
 
     ImGui::SeparatorText("VRAM Guard");
     if (ImGui::Checkbox("Auto-pause Water Reflections when VRAM is high", &g_config.vram_guard)) SaveConfig();
@@ -8613,8 +9097,14 @@ void OnOverlay(effect_runtime*) {
     if (g_config.vram_guard) {
       ImGui::Indent();
       if (ImGui::SliderInt("VRAM threshold", &g_config.vram_guard_pct, 80, 98, "%d%%")) SaveConfig();
-      if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
-        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "Status: Active (Water Reflections paused)");
+      if (ImGui::Checkbox("Tier 2 emergency guard (+3%%: pause Tree Wind & cap Auto-DRS)", &g_config.vram_guard_tier2))
+        SaveConfig();
+      ImGui::SetItemTooltip("For 8 GB GPUs: if VRAM still climbs to threshold+3%% (max 99%%), also pauses Tree Wind "
+                            "streaming and caps Auto-DRS at 67%% to prevent WDDM shared-RAM thrashing.");
+      if (g_vram_guard_tier2_paused.load(std::memory_order_relaxed))
+        ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.36f, 1.0f), "Status: Tier 2 Active (SSR + Tree Wind paused, DRS capped)");
+      else if (g_vram_guard_ssr_paused.load(std::memory_order_relaxed))
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "Status: Tier 1 Active (Water Reflections paused)");
       else
         ImGui::TextDisabled("Status: Standby (resumes below %d%%)", std::max(74, g_config.vram_guard_pct - 6));
       ImGui::Unindent();
@@ -8625,7 +9115,12 @@ void OnOverlay(effect_runtime*) {
   if (ImGui::CollapsingHeader("Telemetry & GPU Profiler")) {
     const float pc_lat = g_pc_latency_ms.load(std::memory_order_relaxed);
     const float gpu_busy = g_gpu_busy_ms.load(std::memory_order_relaxed);
+    const float cpu_sim = g_cpu_sim_ms.load(std::memory_order_relaxed);
+    const float os_q = g_os_queue_ms.load(std::memory_order_relaxed);
     const int bn = erdlss::ClassifyBottleneck(avg_ms, gpu_busy);
+    const float target_ms = g_config.reflex_fps_cap > 0
+                                ? 1000.0f / static_cast<float>(g_config.reflex_fps_cap)
+                                : (g_config.auto_drs ? 1000.0f / static_cast<float>(g_config.auto_drs_target_fps) : 16.67f);
     if (avg_fps > 0.0f) {
       if (fg_active)
         ImGui::Text("FPS: %.0f displayed (FG %ux) | %.1f base (%.2f ms)",
@@ -8636,9 +9131,11 @@ void OnOverlay(effect_runtime*) {
       ImGui::Text("PC Latency: %.1f ms | GPU Busy: %.1f ms (%s) | %s", pc_lat, gpu_busy,
                   bn == 1 ? "GPU-bound" : bn == 2 ? "CPU-bound" : bn == 3 ? "Balanced" : "N/A",
                   ColorSpaceName(g_output_space.load()));
-      if (graph_n > 2)
-        ImGui::PlotLines("##ft_panel", graph, static_cast<int>(graph_n), 0, "Frame time (ms)", 0.0f, max_ms,
-                         ImVec2(-1.0f, 52.0f));
+      if (cpu_sim > 0.05f || os_q > 0.05f) {
+        ImGui::TextDisabled("Pipeline breakdown: CPU Sim %.1f ms | OS Queue %.1f ms | GPU Render %.1f ms", cpu_sim, os_q,
+                            gpu_busy);
+      }
+      if (graph_n > 2) DrawFrameTimeGraph(graph, graph_n, avg_ms, max_ms, target_ms, 58.0f);
     }
     if (ImGui::SmallButton("Reset Stats")) {
       std::lock_guard lock(g_telemetry_mutex);
@@ -8711,6 +9208,176 @@ void OnOverlay(effect_runtime*) {
                   g_scene.exposure);
     }
 
+    ImGui::SeparatorText("In-Game Benchmark & A/B Compare");
+    {
+      static const int kDurs[] = {10, 15, 30, 60};
+      static const char* const kDurNames[] = {"10 s", "15 s", "30 s", "60 s"};
+      int dur_idx = 1;
+      for (int i = 0; i < 4; ++i)
+        if (kDurs[i] == g_config.benchmark_duration_sec) dur_idx = i;
+      ImGui::SetNextItemWidth(76.0f);
+      if (ImGui::Combo("Duration##bench", &dur_idx, kDurNames, 4)) {
+        g_config.benchmark_duration_sec = kDurs[dur_idx];
+        SaveConfig();
+      }
+      ImGui::SameLine();
+      const bool bench_running_now = g_bench_running.load(std::memory_order_relaxed);
+      if (bench_running_now) {
+        float rem = 0.0f;
+        {
+          std::lock_guard block(g_bench_mutex);
+          rem = g_bench.RemainingSec(GetTickCount64());
+        }
+        char clbl[32];
+        std::snprintf(clbl, sizeof(clbl), "Cancel (%.1fs)##bench", rem);
+        if (ImGui::SmallButton(clbl)) {
+          {
+            std::lock_guard block(g_bench_mutex);
+            g_bench.Cancel();
+          }
+          g_bench_running.store(false, std::memory_order_relaxed);
+          ShowToast("Benchmark cancelled");
+        }
+      } else {
+        if (ImGui::SmallButton("Start Benchmark")) StartBenchmarkNow(GetTickCount64());
+      }
+
+      erdlss::BenchmarkSummary last_sum, run_a, run_b;
+      bool has_samples = false;
+      {
+        std::lock_guard block(g_bench_mutex);
+        last_sum = g_bench.last;
+        run_a = g_bench_run_a;
+        run_b = g_bench_run_b;
+        has_samples = !g_bench.samples.empty();
+      }
+      if (last_sum.valid) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Store A")) {
+          std::lock_guard block(g_bench_mutex);
+          g_bench_run_a = g_bench.last;
+          ShowToast("Stored as Run A");
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Store B")) {
+          std::lock_guard block(g_bench_mutex);
+          g_bench_run_b = g_bench.last;
+          ShowToast("Stored as Run B");
+        }
+      }
+      if (has_samples) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export CSV")) {
+          std::string rel;
+          if (ExportBenchmarkCsv(&rel))
+            ShowToast("Saved " + rel);
+          else
+            ShowToast("CSV export failed");
+        }
+      }
+      if (run_a.valid || run_b.valid) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear A/B")) {
+          std::lock_guard block(g_bench_mutex);
+          g_bench_run_a = {};
+          g_bench_run_b = {};
+        }
+        if (ImGui::BeginTable("##bench_ab", 4,
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+          ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+          ImGui::TableSetupColumn(run_a.valid ? ("A: " + run_a.label).c_str() : "Run A", ImGuiTableColumnFlags_WidthStretch, 1.1f);
+          ImGui::TableSetupColumn(run_b.valid ? ("B: " + run_b.label).c_str() : "Run B", ImGuiTableColumnFlags_WidthStretch, 1.1f);
+          ImGui::TableSetupColumn("Delta", ImGuiTableColumnFlags_WidthFixed, 72.0f);
+          ImGui::TableHeadersRow();
+          const auto row = [&](const char* name, float a, float b, const char* fmt, bool higher_better) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(name);
+            ImGui::TableNextColumn();
+            if (run_a.valid) ImGui::Text(fmt, a); else ImGui::TextDisabled("-");
+            ImGui::TableNextColumn();
+            if (run_b.valid) ImGui::Text(fmt, b); else ImGui::TextDisabled("-");
+            ImGui::TableNextColumn();
+            if (run_a.valid && run_b.valid && std::fabs(a) > 0.001f) {
+              const float pct = 100.0f * (b - a) / a;
+              const bool good = higher_better ? (pct >= 0.5f) : (pct <= -0.5f);
+              const bool bad = higher_better ? (pct <= -0.5f) : (pct >= 0.5f);
+              const ImVec4 col = good ? ImVec4(0.42f, 0.92f, 0.56f, 1.0f)
+                               : bad  ? ImVec4(0.95f, 0.45f, 0.40f, 1.0f)
+                                      : ImVec4(0.75f, 0.78f, 0.82f, 1.0f);
+              ImGui::TextColored(col, "%+.1f%%", pct);
+            } else {
+              ImGui::TextDisabled("-");
+            }
+          };
+          row("Avg Disp FPS", run_a.avg_disp_fps, run_b.avg_disp_fps, "%.1f", true);
+          row("Avg Base FPS", run_a.avg_base_fps, run_b.avg_base_fps, "%.1f", true);
+          row("1% Low FPS", run_a.low1_fps, run_b.low1_fps, "%.1f", true);
+          row("0.1% Low FPS", run_a.low01_fps, run_b.low01_fps, "%.1f", true);
+          row("99th %ile (ms)", run_a.p99_ms, run_b.p99_ms, "%.2f", false);
+          row("Stutter Spikes", static_cast<float>(run_a.stutters), static_cast<float>(run_b.stutters), "%.0f", false);
+          row("Avg Latency (ms)", run_a.avg_lat_ms, run_b.avg_lat_ms, "%.1f", false);
+          row("Avg GPU Busy (ms)", run_a.avg_gpu_ms, run_b.avg_gpu_ms, "%.1f", false);
+          row("Peak VRAM (MB)", run_a.peak_vram_mb, run_b.peak_vram_mb, "%.0f", false);
+          ImGui::EndTable();
+        }
+      }
+    }
+
+    ImGui::SeparatorText("Mod VRAM Footprint Breakdown");
+    {
+      const uint64_t b_ngx = g_dlss_vram_bytes.load(std::memory_order_relaxed);
+      const uint64_t b_out = g_output_bytes.load(std::memory_order_relaxed);
+      const uint64_t b_rcas = g_rcas.bytes();
+      uint64_t b_ssr = 0;
+      {
+        std::unique_lock lock(g_ssr_mutex, std::try_to_lock);
+        if (lock.owns_lock()) b_ssr = g_water_ssr.bytes();
+      }
+      const uint64_t b_grass = g_wind_port.bytes();
+      const uint64_t b_tree = g_wind.bytes();
+      const uint64_t b_skin = g_skin.bytes();
+      const uint64_t b_rr = g_rr_guides.bytes();
+      const uint64_t b_stretch = g_stretch.bytes();
+      const uint64_t b_blur = g_object_blur.bytes();
+      const uint64_t b_fg_dlssg = g_fg.estimated_vram_bytes();
+      const uint64_t b_fg_ui = g_fg.ui_target_bytes();
+      const uint64_t b_total =
+          b_ngx + b_out + b_rcas + b_ssr + b_grass + b_tree + b_skin + b_rr + b_stretch + b_blur + b_fg_dlssg + b_fg_ui;
+      if (ImGui::BeginTable("##vram_breakdown", 2,
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("Subsystem", ImGuiTableColumnFlags_WidthStretch, 2.5f);
+        ImGui::TableSetupColumn("VRAM (MB)", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+        ImGui::TableHeadersRow();
+        const auto vrow = [](const char* label, uint64_t bytes, bool always_show) {
+          if (!always_show && bytes == 0) return;
+          ImGui::TableNextRow();
+          ImGui::TableNextColumn();
+          ImGui::TextUnformatted(label);
+          ImGui::TableNextColumn();
+          ImGui::Text("%.1f MB", static_cast<double>(bytes) / 1048576.0);
+        };
+        vrow("DLSS-SR / RR (NGX exact)", b_ngx, true);
+        vrow("DLSS Output Target", b_out, true);
+        vrow("RCAS Sharpening", b_rcas, g_config.rcas_sharpen);
+        vrow("Native Water SSR", b_ssr, b_ssr > 0);
+        vrow("Wind Grass (Ported)", b_grass, b_grass > 0);
+        vrow("Tree Wind / Stream SO", b_tree, b_tree > 0);
+        vrow("NPC Skin Motion", b_skin, b_skin > 0);
+        vrow("Ray Reconstruction Guides", b_rr, b_rr > 0);
+        vrow("Post-TAA Stretch", b_stretch, b_stretch > 0);
+        vrow("Object Motion Blur", b_blur, b_blur > 0);
+        vrow("DLSS-G Frame Gen (Streamline est.)", b_fg_dlssg, b_fg_dlssg > 0);
+        vrow("Frame Gen UI Target", b_fg_ui, b_fg_ui > 0);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Total Mod Overhead");
+        ImGui::TableNextColumn();
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%.1f MB", static_cast<double>(b_total) / 1048576.0);
+        ImGui::EndTable();
+      }
+    }
+
     ImGui::SeparatorText("Live GPU Pass Profiler");
     const bool running = g_ui_profile_running.load(std::memory_order_relaxed);
     ImGui::BeginDisabled(running);
@@ -8761,6 +9428,14 @@ void OnOverlay(effect_runtime*) {
     }
     if (ImGui::Checkbox("Enable remote.txt polling", &g_config.remote_control)) SaveConfig();
     ImGui::SetItemTooltip("Polls remote.txt next to the add-on for automated test commands. Keep off during gameplay.");
+    if (g_fg.loaded()) {
+      if (ImGui::Checkbox("Show only DLSS-G interpolated frames (debug)", &g_config.fg_show_only_interpolated)) {
+        ApplyFgOptions();
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Enables Streamline's eShowOnlyInterpolatedFrame debug flag so you can visually inspect "
+                            "purely generated frames for motion/UI artifacts.");
+    }
   }
 }
 

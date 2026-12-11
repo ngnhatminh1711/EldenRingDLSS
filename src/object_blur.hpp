@@ -39,6 +39,11 @@ class ObjectBlur {
 
   uint64_t copies() const { return copies_.load(); }
   uint64_t transforms() const { return transforms_.load(); }
+  uint64_t bytes() const {
+    if (camera_ == nullptr) return 0;
+    const D3D12_RESOURCE_DESC d = camera_->GetDesc();
+    return d.Width * d.Height * 4ull;
+  }
 
  private:
   ID3D12Device* device_ = nullptr;

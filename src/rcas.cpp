@@ -127,7 +127,14 @@ void Rcas::Shutdown() {
   width_ = height_ = 0;
   format_ = DXGI_FORMAT_UNKNOWN;
   last_used_frame_ = 0;
+  last_direct_ = false;
   status_ = "off";
+}
+
+uint64_t Rcas::bytes() const {
+  if (output_ == nullptr || width_ == 0 || height_ == 0) return 0;
+  const uint64_t bpp = (format_ == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+  return static_cast<uint64_t>(width_) * height_ * bpp;
 }
 
 bool Rcas::EnsureOutput(uint32_t width, uint32_t height, DXGI_FORMAT format, uint64_t frame) {
@@ -234,7 +241,118 @@ ID3D12Resource* Rcas::Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input,
   cmd->ResourceBarrier(2, post);
 
   last_used_frame_ = frame;
+  last_direct_ = false;
   return output_;
+}
+
+ID3D12Resource* Rcas::RunDirect(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, ID3D12Resource* external_target,
+                                D3D12_RESOURCE_STATES target_state, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                float sharpness, float exposure, uint64_t frame, bool* wrote_direct) {
+  if (wrote_direct != nullptr) *wrote_direct = false;
+  if (pso_ == nullptr || cmd == nullptr || input == nullptr || width == 0 || height == 0) return nullptr;
+
+  const DXGI_FORMAT view_fmt = UavViewFormat(format);
+  bool can_direct = false;
+  if (external_target != nullptr && external_target != input && SupportsUavFormat(view_fmt)) {
+    const D3D12_RESOURCE_DESC td = external_target->GetDesc();
+    can_direct = td.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && td.Width == width && td.Height == height &&
+                 td.SampleDesc.Count == 1 && (td.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                 UavViewFormat(td.Format) == view_fmt;
+  }
+  if (!can_direct) return Run(cmd, input, width, height, format, sharpness, exposure, frame);
+
+  // Release any previously allocated internal output once direct-to-target is active.
+  if (output_ != nullptr) RetireOutput(frame);
+
+  ID3D12DescriptorHeap* heap = nullptr;
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu = {};
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+  if (shared_ring_ != nullptr && shared_ring_->ready()) {
+    const auto alloc = shared_ring_->Allocate(2);
+    heap = alloc.heap;
+    cpu = alloc.cpu;
+    gpu = alloc.gpu;
+  } else if (heap_ != nullptr) {
+    if (heap_slot_ + 2 > kFallbackSlots) heap_slot_ = 0;
+    heap = heap_;
+    cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+    gpu = heap_->GetGPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(heap_slot_) * desc_inc_;
+    gpu.ptr += static_cast<UINT64>(heap_slot_) * desc_inc_;
+    heap_slot_ += 2;
+  } else {
+    return nullptr;
+  }
+
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+  srv.Format = view_fmt;
+  srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv.Texture2D.MipLevels = 1;
+  device_->CreateShaderResourceView(input, &srv, cpu);
+
+  D3D12_CPU_DESCRIPTOR_HANDLE uav_cpu = cpu;
+  uav_cpu.ptr += desc_inc_;
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+  uav.Format = view_fmt;
+  uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device_->CreateUnorderedAccessView(external_target, nullptr, &uav, uav_cpu);
+
+  D3D12_RESOURCE_BARRIER pre[2] = {};
+  UINT pre_n = 0;
+  pre[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  pre[pre_n].Transition.pResource = input;
+  pre[pre_n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  pre[pre_n].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  pre[pre_n].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ++pre_n;
+  if (target_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+    pre[pre_n].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[pre_n].Transition.pResource = external_target;
+    pre[pre_n].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    pre[pre_n].Transition.StateBefore = target_state;
+    pre[pre_n].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    ++pre_n;
+  }
+  cmd->ResourceBarrier(pre_n, pre);
+
+  struct Constants {
+    uint32_t width;
+    uint32_t height;
+    float sharpness;
+    float exposure;
+  } c = {width, height, std::clamp(sharpness, 0.0f, 1.0f), exposure > 0.0f ? exposure : 0.0f};
+
+  Marker(cmd, L"ERDLSS RCAS");
+  cmd->SetDescriptorHeaps(1, &heap);
+  cmd->SetComputeRootSignature(rs_);
+  cmd->SetPipelineState(pso_);
+  cmd->SetComputeRoot32BitConstants(0, 4, &c, 0);
+  cmd->SetComputeRootDescriptorTable(1, gpu);
+  cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+
+  D3D12_RESOURCE_BARRIER post[2] = {};
+  post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  post[0].Transition.pResource = input;
+  post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  if (target_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+    post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[1].Transition.pResource = external_target;
+    post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    post[1].Transition.StateAfter = target_state;
+  } else {
+    post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    post[1].UAV.pResource = external_target;
+  }
+  cmd->ResourceBarrier(2, post);
+
+  last_used_frame_ = frame;
+  last_direct_ = true;
+  if (wrote_direct != nullptr) *wrote_direct = true;
+  return external_target;
 }
 
 void Rcas::Trim(uint64_t frame, bool keep) {

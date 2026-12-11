@@ -66,6 +66,8 @@ float Reflex::QueryPcLatencyMs() {
   ID3D12Device* const dev = device_.load(std::memory_order_relaxed);
   if (dev == nullptr || !active()) {
     gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
+    cpu_sim_ms_.store(0.0f, std::memory_order_relaxed);
+    os_queue_ms_.store(0.0f, std::memory_order_relaxed);
     return 0.0f;
   }
   std::lock_guard lock(mutex_);
@@ -74,10 +76,8 @@ float Reflex::QueryPcLatencyMs() {
   std::memset(&result, 0, sizeof(result));
   result.version = NV_LATENCY_RESULT_PARAMS_VER;
   if (NvAPI_D3D_GetLatency(dev, &result) != NVAPI_OK) return 0.0f;
-  double vals[64];
-  double gpu_vals[64];
-  size_t n = 0;
-  size_t gn = 0;
+  double vals[64], gpu_vals[64], cpu_vals[64], queue_vals[64];
+  size_t n = 0, gn = 0, cn = 0, qn = 0;
   for (const auto& f : result.frameReport) {
     if (f.frameID == 0) continue;
     if (f.simStartTime != 0 && f.gpuRenderEndTime > f.simStartTime) {
@@ -88,14 +88,24 @@ float Reflex::QueryPcLatencyMs() {
       const double gms = static_cast<double>(f.gpuRenderEndTime - f.gpuRenderStartTime) / 1000.0;
       if (gms > 0.1 && gms < 500.0 && gn < 64) gpu_vals[gn++] = gms;
     }
+    if (f.simStartTime != 0 && f.renderSubmitEndTime > f.simStartTime) {
+      const double cms = static_cast<double>(f.renderSubmitEndTime - f.simStartTime) / 1000.0;
+      if (cms > 0.05 && cms < 500.0 && cn < 64) cpu_vals[cn++] = cms;
+    }
+    if (f.osRenderQueueStartTime != 0 && f.osRenderQueueEndTime > f.osRenderQueueStartTime) {
+      const double qms = static_cast<double>(f.osRenderQueueEndTime - f.osRenderQueueStartTime) / 1000.0;
+      if (qms >= 0.0 && qms < 500.0 && qn < 64) queue_vals[qn++] = qms;
+    }
   }
-  if (gn > 0) {
-    std::nth_element(gpu_vals, gpu_vals + gn / 2, gpu_vals + gn);
-    gpu_busy_ms_.store(static_cast<float>(gpu_vals[gn / 2]), std::memory_order_relaxed);
-  }
-  if (n == 0) return 0.0f;
-  std::nth_element(vals, vals + n / 2, vals + n);
-  return static_cast<float>(vals[n / 2]);
+  auto median = [](double* arr, size_t count) -> float {
+    if (count == 0) return 0.0f;
+    std::nth_element(arr, arr + count / 2, arr + count);
+    return static_cast<float>(arr[count / 2]);
+  };
+  gpu_busy_ms_.store(median(gpu_vals, gn), std::memory_order_relaxed);
+  cpu_sim_ms_.store(median(cpu_vals, cn), std::memory_order_relaxed);
+  os_queue_ms_.store(median(queue_vals, qn), std::memory_order_relaxed);
+  return median(vals, n);
 }
 
 void Reflex::Marker(int type) {

@@ -672,6 +672,12 @@ void FrameGeneration::Shutdown() {
   presented_multiplier_.store(1, std::memory_order_relaxed);
   pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
   gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
+  cpu_sim_ms_.store(0.0f, std::memory_order_relaxed);
+  os_queue_ms_.store(0.0f, std::memory_order_relaxed);
+  estimated_vram_bytes_.store(0, std::memory_order_relaxed);
+  ui_target_bytes_.store(0, std::memory_order_relaxed);
+  applied_flags_ = ~0u;
+  applied_dynamic_fps_ = -1.0f;
   applied_limit_us_ = ~0u;
   g_sl.reflex_state = nullptr;
   status_ = "shut down";
@@ -713,6 +719,7 @@ void FrameGeneration::TagScene(const FgSceneInputs& in) {
     if (!logged.exchange(true)) Log(2, "Frame generation: " + error + "; no generated frames.");
     return;
   }
+  c.minRelativeLinearDepthObjectSeparation = std::clamp(depth_separation_.load(std::memory_order_relaxed), 1.0f, 200.0f);
   auto* const token = static_cast<sl::FrameToken*>(Token(frame));
   if (token == nullptr) return;
   sl::Resource depth(sl::ResourceType::eTex2d, in.depth, static_cast<uint32_t>(in.depth_state));
@@ -819,6 +826,8 @@ bool FrameGeneration::CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32
     hudless_format_ = format;
     ui_width_ = width;
     ui_height_ = height;
+    const uint64_t hud_bpp = (format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+    ui_target_bytes_.store(static_cast<uint64_t>(width) * height * (hud_bpp + 1ull), std::memory_order_relaxed);
     char text[160];
     std::snprintf(text, sizeof(text), "Frame generation: capturing the UI at %ux%u (format %d, UI layer format %d).",
                   width, height, static_cast<int>(format), static_cast<int>(ui_desc.Format));
@@ -836,6 +845,9 @@ bool FrameGeneration::CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32
       Log(1, "Frame generation: the UI backup texture could not be created.");
       return false;
     }
+    const uint64_t hud_bpp = (format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+    const uint64_t ui_bpp = (ui_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+    ui_target_bytes_.store(static_cast<uint64_t>(width) * height * (hud_bpp + 1ull + ui_bpp), std::memory_order_relaxed);
   }
   return true;
 }
@@ -851,6 +863,7 @@ void FrameGeneration::ReleaseUiTargets() {
   }
   hudless_format_ = DXGI_FORMAT_UNKNOWN;
   ui_width_ = ui_height_ = 0;
+  ui_target_bytes_.store(0, std::memory_order_relaxed);
 }
 
 bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state,
@@ -1074,20 +1087,34 @@ void FrameGeneration::BeforePresent() {
     const bool dynamic = mode < 0 && dynamic_supported_.load(std::memory_order_relaxed);
     const uint32_t generated = mode < 0 ? max : std::clamp(static_cast<uint32_t>(std::max(mode, 2) - 1), 1u, max);
     const int effective = on ? (dynamic ? -1 : static_cast<int>(generated) + 1) : 0;
-    if (effective != applied_mode_) {
+    sl::DLSSGFlags want_flags = static_cast<sl::DLSSGFlags>(0);
+    if (mode != 0) {
+      want_flags = want_flags | sl::DLSSGFlags::eRetainResourcesWhenOff | sl::DLSSGFlags::eRequestVRAMEstimate;
+      if (menu_detection_.load(std::memory_order_relaxed))
+        want_flags = want_flags | sl::DLSSGFlags::eEnableFullscreenMenuDetection;
+      if (dynamic_res_.load(std::memory_order_relaxed))
+        want_flags = want_flags | sl::DLSSGFlags::eDynamicResolutionEnabled;
+      if (show_only_interpolated_.load(std::memory_order_relaxed))
+        want_flags = want_flags | sl::DLSSGFlags::eShowOnlyInterpolatedFrame;
+    }
+    const uint32_t want_flags_u = static_cast<uint32_t>(want_flags);
+    const float dyn_fps = dynamic ? std::max(0.0f, dynamic_target_fps_.load(std::memory_order_relaxed)) : 0.0f;
+    if (effective != applied_mode_ || want_flags_u != applied_flags_ || std::fabs(dyn_fps - applied_dynamic_fps_) > 0.5f) {
       sl::DLSSGOptions options;
       options.mode = !on ? sl::DLSSGMode::eOff : dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
       options.numFramesToGenerate = generated;
-      // Only retain DLSS-G's internal VRAM while the user wants FG on (e.g. paused in menus/loading); when the user
-      // explicitly disables FG (mode == 0), release DLSS-G resources and our UI capture targets to free VRAM.
-      options.flags = mode != 0 ? sl::DLSSGFlags::eRetainResourcesWhenOff : static_cast<sl::DLSSGFlags>(0);
+      options.flags = want_flags;
+      options.dynamicTargetFrameRate = dyn_fps;
       // The scene and the UI are interpolated separately (the UI from the HUD-less image and the UI's alpha).
       options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
       const sl::Result r = g_sl.dlssg_options(kViewport, options);
       if (r == sl::Result::eOk) {
         applied_mode_ = effective;
+        applied_flags_ = want_flags_u;
+        applied_dynamic_fps_ = dyn_fps;
         generating_.store(effective != 0, std::memory_order_relaxed);
         if (effective == 0) presented_multiplier_.store(1, std::memory_order_relaxed);
+        if (mode == 0) estimated_vram_bytes_.store(0, std::memory_order_relaxed);
       } else {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
@@ -1130,8 +1157,9 @@ void FrameGeneration::AfterPresent() {
         if (g_sl.reflex_state(rstate) == sl::Result::eOk && rstate.latencyReportAvailable) {
           double vals[sl::kReflexFrameReportCount];
           double gpu_vals[sl::kReflexFrameReportCount];
-          size_t n = 0;
-          size_t gn = 0;
+          double cpu_vals[sl::kReflexFrameReportCount];
+          double queue_vals[sl::kReflexFrameReportCount];
+          size_t n = 0, gn = 0, cn = 0, qn = 0;
           for (const auto& f : rstate.frameReport) {
             if (f.frameID == 0) continue;
             if (f.simStartTime != 0 && f.gpuRenderEndTime > f.simStartTime) {
@@ -1145,15 +1173,24 @@ void FrameGeneration::AfterPresent() {
                        gn < sl::kReflexFrameReportCount) {
               gpu_vals[gn++] = static_cast<double>(f.gpuActiveRenderTimeUs) / 1000.0;
             }
+            if (f.simStartTime != 0 && f.renderSubmitEndTime > f.simStartTime) {
+              const double cms = static_cast<double>(f.renderSubmitEndTime - f.simStartTime) / 1000.0;
+              if (cms > 0.05 && cms < 500.0 && cn < sl::kReflexFrameReportCount) cpu_vals[cn++] = cms;
+            }
+            if (f.osRenderQueueStartTime != 0 && f.osRenderQueueEndTime > f.osRenderQueueStartTime) {
+              const double qms = static_cast<double>(f.osRenderQueueEndTime - f.osRenderQueueStartTime) / 1000.0;
+              if (qms >= 0.0 && qms < 500.0 && qn < sl::kReflexFrameReportCount) queue_vals[qn++] = qms;
+            }
           }
-          if (n > 0) {
-            std::nth_element(vals, vals + n / 2, vals + n);
-            pc_latency_ms_.store(static_cast<float>(vals[n / 2]), std::memory_order_relaxed);
-          }
-          if (gn > 0) {
-            std::nth_element(gpu_vals, gpu_vals + gn / 2, gpu_vals + gn);
-            gpu_busy_ms_.store(static_cast<float>(gpu_vals[gn / 2]), std::memory_order_relaxed);
-          }
+          auto median = [](double* arr, size_t count) -> float {
+            if (count == 0) return 0.0f;
+            std::nth_element(arr, arr + count / 2, arr + count);
+            return static_cast<float>(arr[count / 2]);
+          };
+          if (n > 0) pc_latency_ms_.store(median(vals, n), std::memory_order_relaxed);
+          if (gn > 0) gpu_busy_ms_.store(median(gpu_vals, gn), std::memory_order_relaxed);
+          if (cn > 0) cpu_sim_ms_.store(median(cpu_vals, cn), std::memory_order_relaxed);
+          if (qn > 0) os_queue_ms_.store(median(queue_vals, qn), std::memory_order_relaxed);
         }
       }
       if (g_attached.load(std::memory_order_relaxed)) {
@@ -1161,6 +1198,8 @@ void FrameGeneration::AfterPresent() {
         if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
           max_generated_ = std::max(1u, state.numFramesToGenerateMax);
           dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
+          vsync_supported_.store(state.bIsVsyncSupportAvailable == sl::Boolean::eTrue, std::memory_order_relaxed);
+          estimated_vram_bytes_.store(state.estimatedVRAMUsageInBytes, std::memory_order_relaxed);
           presented_multiplier_.store(std::max(1u, state.numFramesActuallyPresented), std::memory_order_relaxed);
           // numFramesActuallyPresented: the frames the last present showed (the rendered one and those generated).
           char text[256];
@@ -1186,7 +1225,9 @@ void FrameGeneration::AfterPresent() {
     }
   } else {
     pc_latency_ms_.store(0.0f, std::memory_order_relaxed);
-  gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
+    gpu_busy_ms_.store(0.0f, std::memory_order_relaxed);
+    cpu_sim_ms_.store(0.0f, std::memory_order_relaxed);
+    os_queue_ms_.store(0.0f, std::memory_order_relaxed);
   }
   if (has_retired_.load(std::memory_order_relaxed)) {
     std::lock_guard lock(ui_mutex_);

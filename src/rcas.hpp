@@ -19,6 +19,8 @@ class Rcas {
   bool Init(ID3D12Device* device, SharedSrvRing* shared_ring = nullptr);
   void Shutdown();
   bool ready() const { return pso_ != nullptr; }
+  bool last_was_direct() const { return last_direct_; }
+  uint64_t bytes() const;
   const std::string& status() const { return status_; }
 
   // Runs RCAS from `input` (entered and left in UNORDERED_ACCESS state) into the internal output texture (returned in
@@ -26,6 +28,14 @@ class Rcas {
   // Returns nullptr on failure so the caller can seamlessly fall back to `input`.
   ID3D12Resource* Run(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, uint32_t width, uint32_t height,
                       DXGI_FORMAT format, float sharpness, float exposure, uint64_t frame);
+
+  // Zero-copy variant: when `external_target` supports UNORDERED_ACCESS with matching dimensions and UAV-compatible
+  // format, writes RCAS output directly into `external_target` (entered and left in `target_state`) without allocating
+  // an internal texture or running a CopyResource pass, setting `*wrote_direct = true` and returning `external_target`.
+  // Otherwise falls back seamlessly to Run() with `*wrote_direct = false`.
+  ID3D12Resource* RunDirect(ID3D12GraphicsCommandList* cmd, ID3D12Resource* input, ID3D12Resource* external_target,
+                            D3D12_RESOURCE_STATES target_state, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                            float sharpness, float exposure, uint64_t frame, bool* wrote_direct = nullptr);
 
   // Reclaims the internal output texture when RCAS has been unused for >10 s, and frees retired resize buffers.
   void Trim(uint64_t frame, bool keep);
@@ -47,6 +57,7 @@ class Rcas {
   uint32_t height_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t last_used_frame_ = 0;
+  bool last_direct_ = false;
 
   struct Retired {
     ID3D12Resource* res;

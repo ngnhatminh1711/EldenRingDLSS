@@ -67,6 +67,12 @@ class SkinMotion {
   // One line of statistics since the last call: draws, windows and their bytes per frame, and the GPU's counts of
   // characters patched and matched (from a recent frame; read after the GPU is idle).
   std::string Stats(uint64_t frame);
+  uint64_t bytes() const {
+    uint64_t total = 0;
+    for (ID3D12Resource* r : {table_, store_, prev_, results_})
+      if (r != nullptr) total += r->GetDesc().Width;
+    return total;
+  }
 
  private:
   struct WindowKey {
