@@ -8921,55 +8921,87 @@ void OnOverlay(effect_runtime*) {
       }
     }
 
-    if (ImGui::Checkbox("RCAS sharpening (HDR-safe GPU)", &g_config.rcas_sharpen)) {
+    if (ImGui::Checkbox("Image Sharpening (RCAS)", &g_config.rcas_sharpen)) {
       SaveConfig();
-      ShowToast(g_config.rcas_sharpen ? "RCAS Sharpening: ON" : "RCAS Sharpening: OFF");
+      ShowToast(g_config.rcas_sharpen ? "Image Sharpening: ON" : "Image Sharpening: OFF");
     }
-    ImGui::SetItemTooltip("FidelityFX Robust Contrast Adaptive Sharpening running in perceptual linear HDR directly on "
-                          "DLSS output (~0.08 ms, zero extra copies, no bright-edge halos). Recommended over the game's "
-                          "built-in sharpen filter.");
+    ImGui::SetItemTooltip("Clean, halo-free image sharpening applied to DLSS output (AMD FidelityFX RCAS, HDR-safe). "
+                          "Recommended over Elden Ring's built-in sharpen filter. Sweet spot: 35%% - 55%%.");
     if (g_config.rcas_sharpen) {
       ImGui::Indent();
-      if (ImGui::SliderFloat("RCAS strength", &g_config.rcas_strength, 0.0f, 1.0f, "%.2f")) SaveConfig();
-      ImGui::SetItemTooltip("0.35 - 0.55 is the sweet spot for 1440p/4K without over-sharpening foliage.");
+      int sharp_pct = std::clamp(static_cast<int>(std::lround(g_config.rcas_strength * 100.0f)), 0, 100);
+      if (ImGui::SliderInt("Sharpness", &sharp_pct, 0, 100, "%d%%")) {
+        g_config.rcas_strength = static_cast<float>(sharp_pct) / 100.0f;
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("35%% - 55%% is the sweet spot for 1440p/4K without over-sharpening grass or leaves.");
       if (g_rcas.ready()) {
         if (g_rcas.last_was_direct())
-          ImGui::TextDisabled("  Path: zero-copy direct-to-target (0.0 MB VRAM)");
+          ImGui::TextDisabled("  Zero-copy direct (0.0 MB VRAM)");
         else if (g_rcas.bytes() > 0)
-          ImGui::TextDisabled("  Path: buffered (%.1f MB VRAM)", static_cast<double>(g_rcas.bytes()) / 1048576.0);
+          ImGui::TextDisabled("  Buffered (%.1f MB VRAM)", static_cast<double>(g_rcas.bytes()) / 1048576.0);
       }
       if (g_config.game_sharpening)
         ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
-                           "Tip: disable Game sharpening below to avoid double-sharpening halos.");
+                           "Tip: disable Game's built-in sharpening under Advanced Image Tuning to avoid halos.");
       ImGui::Unindent();
     }
 
-    if (ImGui::Checkbox("Game sharpening on top of DLSS", &g_config.game_sharpening)) SaveConfig();
-    ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output (or RCAS) without double-sharpening.");
-    if (g_config.game_sharpening) {
-      ImGui::Indent();
-      if (ImGui::SliderFloat("Sharpening strength", &g_config.sharpen_strength, 0.0f, 0.5f, "%.2f")) SaveConfig();
-      ImGui::SetItemTooltip("The game uses 0.25 with its own TAA.");
-      ImGui::Unindent();
-    }
-    if (ImGui::Checkbox("Use the game's exposure", &g_config.game_exposure)) {
-      g_reset = true;
-      SaveConfig();
-    }
-    ImGui::SetItemTooltip("Gives DLSS the tonemapper's exposure. Off lets DLSS estimate exposure itself.");
-    if (ImGui::Checkbox("Chromatic aberration (game default)", &g_config.chromatic_aberration)) SaveConfig();
-    ImGui::SetItemTooltip("The game's lens effect: red and blue shift up to a pixel apart toward the left and right "
-                          "edges, which softens the image there. Works with DLSS on or off.");
+    if (ImGui::Checkbox("Chromatic Aberration (edge color fringe)", &g_config.chromatic_aberration)) SaveConfig();
+    ImGui::SetItemTooltip("Elden Ring's lens effect that splits red and blue near screen edges. Turning this OFF makes "
+                          "the sides of the screen noticeably cleaner. Works with DLSS on or off.");
 
-    if (ImGui::SliderFloat("Base texture mip bias (restart)", &g_config.mip_bias, -2.0f, 0.0f, "%+.2f")) SaveConfig();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Auto##mip")) {
-      g_config.mip_bias = -1.0f;
-      SaveConfig();
+    // Friendly preset combo for Texture LOD / Mip Bias (fine control kept inside Advanced Image Tuning).
+    {
+      int mip_idx = 4;  // Custom
+      if (std::fabs(g_config.mip_bias + 1.0f) < 0.02f) mip_idx = 0;
+      else if (std::fabs(g_config.mip_bias) < 0.02f) mip_idx = 1;
+      else if (std::fabs(g_config.mip_bias + 0.5f) < 0.02f) mip_idx = 2;
+      else if (std::fabs(g_config.mip_bias + 1.5f) < 0.02f) mip_idx = 3;
+      static const char* const kMipNames[] = {
+          "Sharp (Recommended)", "Soft / Game Default", "Balanced", "Extra Sharp", "Custom"};
+      static const float kMipVals[] = {-1.0f, 0.0f, -0.5f, -1.5f};
+      if (ImGui::Combo("Texture Sharpness (restart)", &mip_idx, kMipNames, mip_idx == 4 ? 5 : 4)) {
+        if (mip_idx < 4) {
+          g_config.mip_bias = kMipVals[mip_idx];
+          SaveConfig();
+          ShowToast("Texture Sharpness saved (takes effect on restart)");
+        }
+      }
+      ImGui::SetItemTooltip("Keeps ground, armor, and rock textures crisp when DLSS upscales (adjusts texture detail "
+                            "bias at startup).\n- Sharp (Recommended): NVIDIA's optimal -1.0 setting.\n"
+                            "- Soft / Game Default: Elden Ring's stock 0.0 setting.\n"
+                            "Currently active: %+.2f on %llu samplers. Takes effect after restarting the game.",
+                            g_applied_mip_bias, static_cast<unsigned long long>(g_biased_samplers.load()));
     }
-    ImGui::SetItemTooltip("Base LOD bias added to log2(render_scale) for material samplers at startup. NVIDIA recommends "
-                          "-1.00. Currently applied: %+.2f on %llu samplers (changes take effect after restart).",
-                          g_applied_mip_bias, static_cast<unsigned long long>(g_biased_samplers.load()));
+
+    if (ImGui::TreeNode("Advanced Image Tuning")) {
+      if (ImGui::Checkbox("Game's built-in sharpening (legacy)", &g_config.game_sharpening)) SaveConfig();
+      ImGui::SetItemTooltip("Elden Ring's original TAA sharpen filter. Keep OFF when using Image Sharpening (RCAS) to "
+                            "avoid double-sharpening halos.");
+      if (g_config.game_sharpening) {
+        ImGui::Indent();
+        if (ImGui::SliderFloat("Game sharpen strength", &g_config.sharpen_strength, 0.0f, 0.5f, "%.2f")) SaveConfig();
+        ImGui::SetItemTooltip("Elden Ring's default is 0.25.");
+        ImGui::Unindent();
+      }
+      if (ImGui::Checkbox("Use game's auto-exposure", &g_config.game_exposure)) {
+        g_reset = true;
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Passes Elden Ring's brightness exposure to DLSS (Recommended ON). Turn OFF to let DLSS "
+                            "estimate exposure on its own.");
+      if (ImGui::SliderFloat("Custom Mip Bias (restart)", &g_config.mip_bias, -2.0f, 0.0f, "%+.2f")) SaveConfig();
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Auto##mip")) {
+        g_config.mip_bias = -1.0f;
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Exact base texture LOD bias added to log2(render_scale) at startup (-1.00 = NVIDIA Auto). "
+                            "Currently applied: %+.2f on %llu samplers.",
+                            g_applied_mip_bias, static_cast<unsigned long long>(g_biased_samplers.load()));
+      ImGui::TreePop();
+    }
   }
 
   // --- Frame Generation & Reflex ---
