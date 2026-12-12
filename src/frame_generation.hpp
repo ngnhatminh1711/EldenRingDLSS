@@ -118,6 +118,7 @@ class FrameGeneration {
   bool CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32_t height, const D3D12_RESOURCE_DESC& ui_desc,
                        bool need_backup);
   void ReleaseUiTargets();
+  bool CheckDeviceLost();
   void Marker(uint32_t marker, uint32_t frame);
   void* Token(uint32_t frame);
 
@@ -143,6 +144,8 @@ class FrameGeneration {
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged
   std::atomic<uint32_t> ui_frame_{0};       // the frame whose UI images were tagged
+  std::atomic<uint32_t> last_scene_w_{0};   // latest scene width for dynamic resolution options
+  std::atomic<uint32_t> last_scene_h_{0};   // latest scene height for dynamic resolution options
   std::atomic<uint32_t> hold_until_{0};
   std::atomic<bool> submit_marked_{false};
   std::atomic<uint32_t> max_generated_{1};  // DLSS-G's numFramesToGenerateMax

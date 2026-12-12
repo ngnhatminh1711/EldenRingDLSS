@@ -59,9 +59,10 @@ Api g_sl;
 HMODULE g_module = nullptr;
 HMODULE g_reshade = nullptr;
 FrameGeneration::LogFn g_log = nullptr;
-std::atomic<bool> g_attached{false};  // the game's swap chain was created through Streamline
-std::atomic<bool> g_starting{false};  // while Streamline starts, all its warnings and errors are forwarded
-std::atomic<int> g_log_budget{200};   // after that, this many
+std::atomic<bool> g_attached{false};     // the game's swap chain was created through Streamline
+std::atomic<bool> g_device_lost{false};  // GPU TDR / DXGI_ERROR_DEVICE_REMOVED detected; suspend Streamline calls
+std::atomic<bool> g_starting{false};     // while Streamline starts, all its warnings and errors are forwarded
+std::atomic<int> g_log_budget{200};      // after that, this many
 
 const sl::ViewportHandle kViewport{0};
 
@@ -78,6 +79,8 @@ std::string Hex(HRESULT hr) {
 // Streamline's warnings and errors go to ReShade's log as well; everything is in its own log (streamline\sl.log).
 void OnSlMessage(sl::LogType type, const char* message) {
   if (message == nullptr || type == sl::LogType::eInfo) return;
+  if (type == sl::LogType::eError && std::strstr(message, "lost the Device") != nullptr)
+    g_device_lost.store(true, std::memory_order_relaxed);
   if (!g_starting.load() && g_log_budget.fetch_sub(1) <= 0) return;
   std::string text = std::string("Streamline: ") + message;
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
@@ -486,6 +489,7 @@ bool FrameGeneration::Init(ID3D12Device* device, const std::wstring& dir, const 
                            HMODULE reshade, LogFn log, SharedSrvRing* shared_ring) {
   g_log = log;
   g_reshade = reshade;
+  g_device_lost.store(false, std::memory_order_relaxed);
   device_ = device;
   shared_ring_ = (shared_ring != nullptr && shared_ring->ready()) ? shared_ring : nullptr;
   dir_ = dir;
@@ -639,6 +643,7 @@ bool FrameGeneration::attached() const { return g_attached.load(); }
 void FrameGeneration::Shutdown() {
   if (!loaded_.exchange(false)) return;
   g_attached = false;
+  g_device_lost.store(false, std::memory_order_relaxed);
   RemoveHooks();
   {
     std::lock_guard lock(ui_mutex_);
@@ -704,10 +709,30 @@ void FrameGeneration::Marker(uint32_t marker, uint32_t frame) {
   if (token != nullptr) g_sl.marker(static_cast<sl::PCLMarker>(marker), *token);
 }
 
+bool FrameGeneration::CheckDeviceLost() {
+  if (g_device_lost.load(std::memory_order_relaxed)) {
+    generating_.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  if (device_ != nullptr) {
+    const HRESULT reason = device_->GetDeviceRemovedReason();
+    if (reason != S_OK) {
+      if (!g_device_lost.exchange(true, std::memory_order_relaxed)) {
+        generating_.store(false, std::memory_order_relaxed);
+        Log(1, "Frame generation: GPU device lost (" + Hex(reason) + "); suspending Streamline calls.");
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 void FrameGeneration::TagScene(const FgSceneInputs& in) {
-  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0 || in.cmd == nullptr ||
-      in.depth == nullptr || in.motion == nullptr || in.width == 0 || in.height == 0)
+  if (!g_attached.load(std::memory_order_relaxed) || CheckDeviceLost() || mode_.load(std::memory_order_relaxed) == 0 ||
+      in.cmd == nullptr || in.depth == nullptr || in.motion == nullptr || in.width == 0 || in.height == 0)
     return;
+  last_scene_w_.store(in.width, std::memory_order_relaxed);
+  last_scene_h_.store(in.height, std::memory_order_relaxed);
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   if (frame < hold_until_.load(std::memory_order_relaxed)) return;
   const uint32_t last = scene_frame_.load(std::memory_order_relaxed);
@@ -741,7 +766,8 @@ void FrameGeneration::TagScene(const FgSceneInputs& in) {
 }
 
 ID3D12Resource* FrameGeneration::DummyUi() {
-  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0) return nullptr;
+  if (!g_attached.load(std::memory_order_relaxed) || CheckDeviceLost() || mode_.load(std::memory_order_relaxed) == 0)
+    return nullptr;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   if (frame < hold_until_.load(std::memory_order_relaxed) || ui_frame_.load(std::memory_order_relaxed) == frame)
     return nullptr;
@@ -869,8 +895,8 @@ void FrameGeneration::ReleaseUiTargets() {
 bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state,
                               DXGI_FORMAT format, uint32_t width, uint32_t height,
                               D3D12_CPU_DESCRIPTOR_HANDLE* hudless, bool use_backup) {
-  if (!g_attached.load(std::memory_order_relaxed) || mode_.load(std::memory_order_relaxed) == 0 || cmd == nullptr ||
-      ui == nullptr || hudless == nullptr)
+  if (!g_attached.load(std::memory_order_relaxed) || CheckDeviceLost() || mode_.load(std::memory_order_relaxed) == 0 ||
+      cmd == nullptr || ui == nullptr || hudless == nullptr)
     return false;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   if (frame < hold_until_.load(std::memory_order_relaxed)) return false;
@@ -1041,7 +1067,7 @@ void FrameGeneration::EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, 
 }
 
 void FrameGeneration::BeforePresent() {
-  if (!loaded_.load(std::memory_order_relaxed)) return;
+  if (!loaded_.load(std::memory_order_relaxed) || CheckDeviceLost()) return;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   const int mode = mode_.load(std::memory_order_relaxed);
   // Reflex: DLSS-G requires low-latency mode (keeps Boost if requested); frameLimitUs works independently.
@@ -1088,11 +1114,14 @@ void FrameGeneration::BeforePresent() {
     const uint32_t generated = mode < 0 ? max : std::clamp(static_cast<uint32_t>(std::max(mode, 2) - 1), 1u, max);
     const int effective = on ? (dynamic ? -1 : static_cast<int>(generated) + 1) : 0;
     sl::DLSSGFlags want_flags = static_cast<sl::DLSSGFlags>(0);
+    const uint32_t dyn_w = last_scene_w_.load(std::memory_order_relaxed);
+    const uint32_t dyn_h = last_scene_h_.load(std::memory_order_relaxed);
+    const bool use_dyn_res = dynamic_res_.load(std::memory_order_relaxed) && dyn_w > 0 && dyn_h > 0;
     if (mode != 0) {
       want_flags = want_flags | sl::DLSSGFlags::eRetainResourcesWhenOff | sl::DLSSGFlags::eRequestVRAMEstimate;
       if (menu_detection_.load(std::memory_order_relaxed))
         want_flags = want_flags | sl::DLSSGFlags::eEnableFullscreenMenuDetection;
-      if (dynamic_res_.load(std::memory_order_relaxed))
+      if (use_dyn_res)
         want_flags = want_flags | sl::DLSSGFlags::eDynamicResolutionEnabled;
       if (show_only_interpolated_.load(std::memory_order_relaxed))
         want_flags = want_flags | sl::DLSSGFlags::eShowOnlyInterpolatedFrame;
@@ -1104,6 +1133,10 @@ void FrameGeneration::BeforePresent() {
       options.mode = !on ? sl::DLSSGMode::eOff : dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
       options.numFramesToGenerate = generated;
       options.flags = want_flags;
+      if (use_dyn_res) {
+        options.dynamicResWidth = dyn_w;
+        options.dynamicResHeight = dyn_h;
+      }
       options.dynamicTargetFrameRate = dyn_fps;
       // The scene and the UI are interpolated separately (the UI from the HUD-less image and the UI's alpha).
       options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
@@ -1133,7 +1166,7 @@ void FrameGeneration::BeforePresent() {
 }
 
 void FrameGeneration::AfterPresent() {
-  if (!loaded_.load(std::memory_order_relaxed)) return;
+  if (!loaded_.load(std::memory_order_relaxed) || CheckDeviceLost()) return;
   const uint32_t frame = frame_.load(std::memory_order_relaxed);
   const bool active = mode_.load(std::memory_order_relaxed) != 0 ||
                       reflex_.load(std::memory_order_relaxed) != 0 ||
@@ -1244,7 +1277,7 @@ void FrameGeneration::AfterPresent() {
 }
 
 void FrameGeneration::OnSubmit() {
-  if (!loaded_.load(std::memory_order_relaxed)) return;
+  if (!loaded_.load(std::memory_order_relaxed) || CheckDeviceLost()) return;
   if (mode_.load(std::memory_order_relaxed) == 0 && reflex_.load(std::memory_order_relaxed) == 0 &&
       fps_limit_.load(std::memory_order_relaxed) == 0)
     return;

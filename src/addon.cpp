@@ -846,7 +846,7 @@ void SetObjectBlur(bool enabled) {
 void ApplyFgOptions() {
   if (!g_fg.loaded()) return;
   g_fg.SetMenuDetection(g_config.fg_menu_detection);
-  g_fg.SetDynamicResolution(g_config.auto_drs || g_config.render_scale.load() < 0.99f);
+  g_fg.SetDynamicResolution(g_config.auto_drs);
   g_fg.SetDynamicTargetFps(g_config.fg_dynamic_target_fps);
   g_fg.SetDepthSeparation(g_config.fg_depth_separation);
   g_fg.SetShowOnlyInterpolated(g_config.fg_show_only_interpolated);
@@ -1170,6 +1170,7 @@ void SaveConfig() {
   WriteInt(L"CompareMode", g_config.compare_mode);
   WriteInt(L"BenchmarkKey", g_config.benchmark_key);
   WriteInt(L"BenchmarkDuration", g_config.benchmark_duration_sec);
+  WriteInt(L"Dred", g_config.dred);
 }
 
 void SaveUserProfileName(int slot, const std::string& name) {
@@ -9529,6 +9530,9 @@ void OnOverlay(effect_runtime*) {
     }
     if (ImGui::Checkbox("Enable remote.txt polling", &g_config.remote_control)) SaveConfig();
     ImGui::SetItemTooltip("Polls remote.txt next to the add-on for automated test commands. Keep off during gameplay.");
+    if (ImGui::Checkbox("GPU crash report (DRED, restart)", &g_config.dred)) SaveConfig();
+    ImGui::SetItemTooltip("Enables Windows D3D12 DRED breadcrumbs at startup (minimal overhead). If the GPU ever hangs "
+                          "or resets, writes the exact failing pass and page-fault address to shots/dred.txt.");
     if (g_fg.loaded()) {
       if (ImGui::Checkbox("Show only DLSS-G interpolated frames (debug)", &g_config.fg_show_only_interpolated)) {
         ApplyFgOptions();
